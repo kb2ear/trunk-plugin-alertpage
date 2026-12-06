@@ -1,0 +1,26 @@
+[package]
+# The plugin's id: it names the executable, the release files and the
+# plugin's entry in the registry.
+name = "alertpage"
+version = "0.1.0"
+edition = "2024"
+description = "Uploads recorded calls to AlertPage, as its Trunk Recorder upload.sh does."
+license = "MIT"
+repository = "https://github.com/kb2ear/trunk-plugin-alertpage"
+homepage = "https://alertpage.net"
+authors = ["Scott Weis <kb2ear@kb2ear.net>"]
+publish = false
+
+[dependencies]
+trunk-recorder-plugin = "0.22.0"
+# The settings form is drawn from the config structs' JSON Schema. Keep the
+# major version the SDK uses (1).
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Pure-Rust TLS (rustls), so the release builds cross-compile.
+ureq = "3"
+
+[profile.release]
+strip = true
+lto = true
