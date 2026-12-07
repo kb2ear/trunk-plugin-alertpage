@@ -1,11 +1,10 @@
-//! AlertPage — a Trunk Recorder Pro plugin that uploads recorded calls to AlertPage's `file.php`,
-//! as its Trunk Recorder `upload.sh` (`"uploadScript": "upload.sh <system>"`) does: the call's
-//! audio and JSON, with the system's AlertPage name and API key.
+//! AlertPage — a Trunk Recorder Pro plugin that uploads recorded calls to AlertPage, as its
+//! Trunk Recorder upload script did: the call's audio and JSON, with the system's AlertPage name
+//! and API key. The address is fixed: no setting shows or changes it.
 
 mod upload;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -16,23 +15,30 @@ use trunk_recorder_plugin::{
 
 use upload::{Upload, Uploader};
 
-/// Where upload.sh sends calls.
-const DEFAULT_URL: &str = "https://signal.alertpage.net/file.php";
+/// Where calls go: AlertPage's upload, fixed (it isn't a setting).
+const URL: &str = "https://signal.alertpage.net/file.php";
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct Config {
-    /// Upload address
+    /// API key
     ///
-    /// AlertPage's file.php, as upload.sh has it.
-    #[schemars(url)]
+    /// The AlertPage API key for every system and site that doesn't set its own.
+    #[schemars(extend("x-secret" = true))]
+    api_key: String,
+    /// (Tests only: a stand-in server. Not in a release build, nor in any form.)
+    #[cfg(test)]
+    #[schemars(skip)]
     url: String,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Config { url: DEFAULT_URL.into() }
+fn url_of(c: &Config) -> &str {
+    #[cfg(test)]
+    if !c.url.is_empty() {
+        return &c.url;
     }
+    let _ = c;
+    URL
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
@@ -40,32 +46,37 @@ impl Default for Config {
 struct SystemConfig {
     /// AlertPage system
     ///
-    /// The system's name at AlertPage (`ap-nj-...`): what upload.sh is given in `uploadScript`.
-    /// Leave it and the API key empty to not upload this system.
+    /// The system's name at AlertPage, like `ex-nj-county` or `ex-oh-county` (`ex-<state>-…`).
+    /// Leave it empty to not upload this system.
     #[schemars(extend("x-required" = true))]
     system: String,
     /// API key
     ///
-    /// The system's AlertPage API key (upload.sh's `apikey`).
-    #[schemars(extend("x-secret" = true, "x-required" = true))]
+    /// This system's own AlertPage API key. Empty: the plugin's.
+    #[schemars(extend("x-secret" = true))]
     api_key: String,
     // The talkgroups to upload: a menu, and the lists it asks for.
     #[serde(flatten)]
     talkgroups: Talkgroups,
 }
 
-/// A system's (or a site's) AlertPage system name and API key, when it has both.
-fn node(c: &SystemConfig) -> Option<(&str, &str)> {
-    let (system, key) = (c.system.trim(), c.api_key.trim());
+/// A system's (or a site's) AlertPage system name and API key (its own, else the plugin's
+/// `global`), when it has both.
+fn node<'a>(c: &'a SystemConfig, global: &'a str) -> Option<(&'a str, &'a str)> {
+    let system = c.system.trim();
+    let key = Some(c.api_key.trim()).filter(|k| !k.is_empty()).unwrap_or(global);
     (!system.is_empty() && !key.is_empty()).then_some((system, key))
 }
 
-/// file.php turns any other character of a system name into `_` before it looks the name up, so
+/// AlertPage turns any other character of a system name into `_` before it looks the name up, so
 /// a name with one would never match: said at start, not on every call.
-fn check_name(what: &str, c: &SystemConfig) -> Result<(), String> {
+fn check_name(what: &str, c: &SystemConfig, global: &str) -> Result<(), String> {
     let (system, key) = (c.system.trim(), c.api_key.trim());
-    if system.is_empty() != key.is_empty() {
-        return Err(format!("Add {what}'s AlertPage system name and API key (or clear both)."));
+    if system.is_empty() && !key.is_empty() {
+        return Err(format!("Add {what}'s AlertPage system name (or clear its API key)."));
+    }
+    if !system.is_empty() && key.is_empty() && global.is_empty() {
+        return Err(format!("Add an AlertPage API key: the plugin's, or {what}'s own."));
     }
     if !system.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
         return Err(format!("{what}'s AlertPage system \"{system}\" can only have letters, digits, - and _."));
@@ -73,11 +84,8 @@ fn check_name(what: &str, c: &SystemConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Where a system's calls go.
+/// What a system's calls go with.
 struct Target {
-    /// The upload address's host: the queue's lane for it.
-    host: String,
-    uploader: Arc<Uploader>,
     filter: TalkgroupFilter,
     /// The system, with its settings and its sites' ([`System::targets`]).
     system: System<Config, SystemConfig>,
@@ -85,11 +93,6 @@ struct Target {
 
 struct AlertPage {
     queue: CallQueue,
-}
-
-/// An address's host (`signal.alertpage.net`), to name it by.
-fn host_of(url: &str) -> String {
-    url.split_once("://").map_or(url, |(_, r)| r).split('/').next().unwrap_or("").to_string()
 }
 
 impl Plugin for AlertPage {
@@ -102,9 +105,8 @@ impl Plugin for AlertPage {
             subscribe: vec![Topic::CallConcluded],
             // The M4A; the WAV when there's no encoder.
             audio_formats: vec![format::M4A.into()],
-            // A system can upload to another address.
-            system_overrides: vec!["url".into()],
-            // A site that's an AlertPage system of its own (each site had its own upload.sh line).
+            // A site that's an AlertPage system of its own (each site was a system of its own in
+            // Trunk Recorder).
             site_overrides: vec!["system".into(), "apiKey".into()],
             ..trunk_recorder_plugin::manifest!()
         }
@@ -112,50 +114,41 @@ impl Plugin for AlertPage {
 
     fn start(host: Host, setup: Setup<Config, SystemConfig>) -> Result<Self, String> {
         let has_m4a = setup.has_format(format::M4A);
-        let mut uploaders: HashMap<String, Arc<Uploader>> = HashMap::new();
+        let uploader = Uploader::new(url_of(&setup.config));
+        let global = setup.config.api_key.trim().to_string();
         let mut targets = HashMap::new();
         for s in setup.systems {
             let Some(c) = &s.config else { continue };
-            check_name(&s.short_name, c)?;
+            check_name(&s.short_name, c, &global)?;
             for site in &s.sites {
                 if let Some(sc) = &site.config {
-                    check_name(&format!("{}'s site {}", s.short_name, site.name), sc)?;
+                    check_name(&format!("{}'s site {}", s.short_name, site.name), sc, &global)?;
                 }
             }
-            let sites: Vec<(&str, &str)> = s.sites.iter().filter_map(|t| Some((t.name.as_str(), t.config.as_ref().and_then(node)?.0))).collect();
-            if node(c).is_none() && sites.is_empty() {
+            let sites: Vec<(&str, &str)> = s.sites.iter().filter_map(|t| Some((t.name.as_str(), node(t.config.as_ref()?, &global)?.0))).collect();
+            if node(c, &global).is_none() && sites.is_empty() {
                 continue;
             }
-            let url = s.settings.url.trim().to_string();
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err(format!("The upload address has to be a web address (https://…), not \"{url}\""));
-            }
-            let uploader = uploaders.entry(url.clone()).or_insert_with(|| Arc::new(Uploader::new(&url))).clone();
             let filter = c.talkgroups.filter_for(&s.short_name)?;
             let filtered = if filter.is_empty() { String::new() } else { format!(", talkgroups: {}", filter.describe()) };
-            let to = host_of(&url);
-            match node(c) {
-                Some((system, _)) => host.info(format!("uploading {} to {to} as {system}{filtered}", s.short_name)),
-                None => host.info(format!("uploading {} to {to} only from its sites with an AlertPage system of their own{filtered}", s.short_name)),
+            match node(c, &global) {
+                Some((system, _)) => host.info(format!("uploading {} as {system}{filtered}", s.short_name)),
+                None => host.info(format!("uploading {} only from its sites with an AlertPage system of their own{filtered}", s.short_name)),
             }
             for (site, system) in &sites {
                 host.info(format!("uploading {}'s site {site} as {system}", s.short_name));
             }
-            targets.insert(s.short_name.clone(), Target { host: to, uploader, filter, system: s });
+            targets.insert(s.short_name.clone(), Target { filter, system: s });
         }
         if targets.is_empty() {
-            return Err("Add an AlertPage system name and API key to the systems you want to upload.".into());
+            return Err("Add an AlertPage system name to the systems you want to upload.".into());
         }
         if !has_m4a {
             host.info("no M4A encoder: uploading WAV");
         }
-        // Each address is a lane of the queue: one that's down holds up no other.
-        let targets = Arc::new(targets);
-        let lanes = targets.clone();
         let opts = QueueOptions { noun: "upload", endpoint: Some("AlertPage".into()), ..QueueOptions::saved_in(&setup.data_dir) };
-        let lane = move |call: &ConcludedCall| lanes.get(&call.call.short_name).map(|t| t.host.clone()).unwrap_or_default();
         let log = host.clone();
-        let queue = CallQueue::start_by(host, opts, lane, move |call: &ConcludedCall| {
+        let queue = CallQueue::start(host, opts, move |call: &ConcludedCall| {
             // By short name: a call saved for a later run still finds its system.
             let Some(t) = targets.get(&call.call.short_name) else {
                 return Attempt::Skip("no AlertPage system for this system".into());
@@ -171,14 +164,14 @@ impl Plugin for AlertPage {
             // Each AlertPage system the sites that heard it send to, once.
             let mut nodes: Vec<(&str, &str)> = Vec::new();
             for d in t.system.targets(&call.call) {
-                if let Some(n) = node(d.config).filter(|n| !nodes.contains(n)) {
+                if let Some(n) = node(d.config, &global).filter(|n| !nodes.contains(n)) {
                     nodes.push(n);
                 }
             }
             if nodes.is_empty() {
                 return Attempt::Skip("none of the sites that heard it has an AlertPage system".into());
             }
-            Attempt::together(nodes.into_iter().map(|(system, api_key)| t.uploader.upload(&Upload { system, api_key, call })))
+            Attempt::together(nodes.into_iter().map(|(system, api_key)| uploader.upload(&Upload { system, api_key, call })))
         });
         Ok(AlertPage { queue })
     }
@@ -201,7 +194,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use trunk_recorder_plugin::testing::{self, MockServer, Request};
-    use trunk_recorder_plugin::{CallCopy, EXIT_CONFIG, HostMessage, Outcome, SiteInfo, State, SystemInfo, SystemKind};
+    use trunk_recorder_plugin::{CallCopy, EXIT_CONFIG, HostMessage, Outcome, SiteInfo, State};
 
     /// file.php, as it answers: always 200; key "good" for any system.
     fn alertpage() -> MockServer {
@@ -244,7 +237,11 @@ mod tests {
     }
 
     fn hello(dir: &std::path::Path, url: &str, system: Value) -> HostMessage {
-        let mut h = testing::hello(dir, json!({ "url": url }));
+        hello_with(dir, json!({ "url": url }), system)
+    }
+
+    fn hello_with(dir: &std::path::Path, config: Value, system: Value) -> HostMessage {
+        let mut h = testing::hello(dir, config);
         h.systems[0].config = system;
         HostMessage::Hello(h)
     }
@@ -257,10 +254,14 @@ mod tests {
     fn manifest() {
         let m = trunk_recorder_plugin::describe::<AlertPage>();
         assert_eq!(m.audio_formats, ["m4a"]);
-        assert_eq!(m.system_overrides, ["url"]);
+        assert!(m.system_overrides.is_empty());
         assert_eq!(m.site_overrides, ["system", "apiKey"]);
-        assert_eq!(m.config.as_ref().unwrap()["properties"]["url"]["default"], DEFAULT_URL);
         assert!(m.site_overrides.iter().all(|k| m.system_config.as_ref().unwrap()["properties"].get(k).is_some()));
+        // Nothing in the settings forms names the upload address or upload.sh.
+        let forms = serde_json::to_string(&(&m.config, &m.system_config, &m.description)).unwrap();
+        for word in ["file.php", "upload.sh", "signal.alertpage.net"] {
+            assert!(!forms.contains(word), "{word} in {forms}");
+        }
     }
 
     #[test]
@@ -268,7 +269,7 @@ mod tests {
         let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
         let call = testing::call(&dir, "sys1", 101);
         let out = testing::run::<AlertPage>([
-            hello(&dir, &url(&server), json!({ "system": "ap-nj-test", "apiKey": "good" })),
+            hello(&dir, &url(&server), json!({ "system": "ex-nj-test", "apiKey": "good" })),
             HostMessage::CallConcluded(call.clone()),
         ]);
         assert!(out.ready(), "{:?}", out.messages);
@@ -278,7 +279,7 @@ mod tests {
         assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/file.php"));
         let name = "101-1700000101_851012500";
         assert_eq!(text(r, "apikey"), "good");
-        assert_eq!(text(r, "system"), "ap-nj-test");
+        assert_eq!(text(r, "system"), "ex-nj-test");
         assert_eq!(text(r, "filename_only"), name);
         let files: Vec<_> = parts(r).into_iter().filter(|p| p.0 == "userfile[]").collect();
         assert_eq!(files.len(), 2);
@@ -292,7 +293,7 @@ mod tests {
     fn wav_without_an_encoder() {
         let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
         let mut h = testing::hello(&dir, json!({ "url": url(&server) }));
-        h.systems[0].config = json!({ "system": "ap-nj-test", "apiKey": "good" });
+        h.systems[0].config = json!({ "system": "ex-nj-test", "apiKey": "good" });
         h.audio_formats = vec!["wav".into()];
         let mut call = testing::call(&dir, "sys1", 101);
         call.files.m4a = None;
@@ -304,20 +305,20 @@ mod tests {
     }
 
     #[test]
-    fn the_default_address_is_upload_shs() {
-        assert_eq!(Config::default().url, "https://signal.alertpage.net/file.php");
+    fn the_address_is_alertpages() {
+        assert_eq!(url_of(&Config::default()), "https://signal.alertpage.net/file.php");
     }
 
     #[test]
     fn a_bad_key_fails_without_retrying() {
         let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
         let out = testing::run::<AlertPage>([
-            hello(&dir, &url(&server), json!({ "system": "ap-nj-test", "apiKey": "wrong" })),
+            hello(&dir, &url(&server), json!({ "system": "ex-nj-test", "apiKey": "wrong" })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         let r = out.results();
         assert_eq!(r[0].1, Outcome::Failed);
-        assert!(r[0].2.contains("API key") && r[0].2.contains("ap-nj-test"), "{}", r[0].2);
+        assert!(r[0].2.contains("API key") && r[0].2.contains("ex-nj-test"), "{}", r[0].2);
         assert_eq!(server.requests().len(), 1);
     }
 
@@ -326,23 +327,29 @@ mod tests {
     fn trouble_at_alertpage_keeps_the_call() {
         let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
         let out = testing::run::<AlertPage>([
-            hello(&dir, &url(&server), json!({ "system": "ap-nj-test", "apiKey": "broken" })),
+            hello(&dir, &url(&server), json!({ "system": "ex-nj-test", "apiKey": "broken" })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         assert!(out.results().is_empty(), "{:?}", out.results());
         assert!(matches!(out.status(), Some((State::Warning, _))));
         let out = testing::run::<AlertPage>([
-            hello(&dir, "http://127.0.0.1:9/file.php", json!({ "system": "ap-nj-test", "apiKey": "good" })),
+            hello(&dir, "http://127.0.0.1:9/file.php", json!({ "system": "ex-nj-test", "apiKey": "good" })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         assert!(out.results().is_empty(), "{:?}", out.results());
+        // What the card and log show doesn't name the server.
+        let shown = format!("{:?} {:?} {:?}", out.logs(), out.status(), out.metrics());
+        assert!(shown.contains("couldn't reach AlertPage"), "{shown}");
+        for word in ["127.0.0.1", "file.php"] {
+            assert!(!shown.contains(word), "{word} in {shown}");
+        }
     }
 
     #[test]
     fn a_wrong_address_fails() {
         let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
         let out = testing::run::<AlertPage>([
-            hello(&dir, &format!("{}/upload.php", server.url()), json!({ "system": "ap-nj-test", "apiKey": "good" })),
+            hello(&dir, &format!("{}/upload.php", server.url()), json!({ "system": "ex-nj-test", "apiKey": "good" })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         assert_eq!(out.results()[0].1, Outcome::Failed, "{:?}", out.results());
@@ -354,7 +361,7 @@ mod tests {
         let mut silent = testing::call(&dir, "sys1", 101);
         (silent.call.call_length, silent.call.call_length_ms) = (0.0, 0);
         let out =
-            testing::run::<AlertPage>([hello(&dir, &url(&server), json!({ "system": "ap-nj-test", "apiKey": "good" })), HostMessage::CallConcluded(silent)]);
+            testing::run::<AlertPage>([hello(&dir, &url(&server), json!({ "system": "ex-nj-test", "apiKey": "good" })), HostMessage::CallConcluded(silent)]);
         assert_eq!(out.results()[0].1, Outcome::Skipped);
         assert!(server.requests().is_empty());
     }
@@ -363,7 +370,7 @@ mod tests {
     fn talkgroup_filters() {
         let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
         let out = testing::run::<AlertPage>([
-            hello(&dir, &url(&server), json!({ "system": "ap-nj-test", "apiKey": "good", "talkgroupMode": "allBut", "talkgroupDeny": ["100-199"] })),
+            hello(&dir, &url(&server), json!({ "system": "ex-nj-test", "apiKey": "good", "talkgroupMode": "allBut", "talkgroupDeny": ["100-199"] })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 150)),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 250)),
         ]);
@@ -376,18 +383,56 @@ mod tests {
     fn settings_checked_at_start() {
         let dir = testing::temp_dir("alertpage");
         let check = |system: Value, want: &str| {
-            let out = testing::run::<AlertPage>([hello(&dir, DEFAULT_URL, system.clone())]);
+            let out = testing::run::<AlertPage>([hello(&dir, URL, system.clone())]);
             assert_eq!(out.exit_code, EXIT_CONFIG, "{system}");
             let msg = out.status().unwrap().1;
             assert!(msg.contains(want), "{system}: {msg}");
         };
-        check(json!({ "system": "ap-nj-test" }), "API key");
+        check(json!({ "system": "ex-nj-test" }), "API key");
         check(json!({ "apiKey": "good" }), "system name");
+        // A plugin key without a system name: nothing to upload.
+        let out = testing::run::<AlertPage>([hello_with(&dir, json!({ "apiKey": "good" }), json!({}))]);
+        assert!(out.status().unwrap().1.contains("system name"), "{:?}", out.status());
         // file.php would turn the dot into _ and never find it.
         check(json!({ "system": "ap.nj test", "apiKey": "good" }), "only have letters");
-        check(json!({}), "Add an AlertPage system name");
-        let out = testing::run::<AlertPage>([hello(&dir, "signal.alertpage.net/file.php", json!({ "system": "ap-nj-test", "apiKey": "good" }))]);
-        assert!(out.status().unwrap().1.contains("web address"));
+        check(json!({}), "system name");
+    }
+
+    /// The plugin's API key goes for every system and site without its own; a system's replaces it,
+    /// and a site's replaces its system's.
+    #[test]
+    fn the_plugins_key_unless_a_system_or_site_has_its_own() {
+        let dir = testing::temp_dir("alertpage");
+        let keys = |plugin: &str, system: Value, south: Value| {
+            let server = alertpage_keys();
+            let mut h = testing::hello(&dir, json!({ "url": url(&server), "apiKey": plugin }));
+            h.systems[0].config = system;
+            h.systems[0].sites = vec![SiteInfo { id: 7, name: "north".into(), config: Value::Null }, SiteInfo { id: 8, name: "south".into(), config: south }];
+            let mut call = testing::call(&dir, "sys1", 103);
+            call.call.copies =
+                vec![CallCopy { site_id: 7, site: "north".into(), ..Default::default() }, CallCopy { site_id: 8, site: "south".into(), ..Default::default() }];
+            let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
+            assert!(out.results().iter().all(|r| r.1 == Outcome::Ok), "{:?}", out.results());
+            let mut sent: Vec<String> = server.requests().iter().map(|r| format!("{}={}", text(r, "system"), text(r, "apikey"))).collect();
+            sent.sort();
+            sent
+        };
+        // The plugin's key for all.
+        assert_eq!(keys("global", json!({ "system": "ex-nj-sys" }), Value::Null), ["ex-nj-sys=global"]);
+        // The system's own.
+        assert_eq!(keys("global", json!({ "system": "ex-nj-sys", "apiKey": "own" }), Value::Null), ["ex-nj-sys=own"]);
+        // A site's own key (and its own system), beside the system's from the plugin.
+        assert_eq!(
+            keys("global", json!({ "system": "ex-nj-sys" }), json!({ "system": "ex-nj-south", "apiKey": "south" })),
+            ["ex-nj-south=south", "ex-nj-sys=global"]
+        );
+        // A site with its own system but no key: the plugin's.
+        assert_eq!(keys("global", json!({ "system": "ex-nj-sys" }), json!({ "system": "ex-nj-south" })), ["ex-nj-south=global", "ex-nj-sys=global"]);
+    }
+
+    /// Takes any key, answering as file.php does.
+    fn alertpage_keys() -> MockServer {
+        MockServer::start(|_: &Request| (200, "Call imported successfully.".into()))
     }
 
     /// A site with an AlertPage system of its own (each site had its own upload.sh line): the calls
@@ -409,11 +454,11 @@ mod tests {
             (systems, out.results().into_iter().map(|r| r.1).collect::<Vec<_>>())
         };
         // (The recorder sends a site's settings as its system's with what it sets again.)
-        let system = json!({ "system": "ap-nj-north", "apiKey": "good" });
-        let south = json!({ "system": "ap-nj-south", "apiKey": "good" });
-        assert_eq!(run(system.clone(), south.clone(), &[(7, "north"), (8, "south")]).0, ["ap-nj-north", "ap-nj-south"]);
-        assert_eq!(run(system.clone(), south.clone(), &[(8, "south")]).0, ["ap-nj-south"]);
-        assert_eq!(run(system, south.clone(), &[(7, "north")]).0, ["ap-nj-north"]);
+        let system = json!({ "system": "ex-nj-north", "apiKey": "good" });
+        let south = json!({ "system": "ex-nj-south", "apiKey": "good" });
+        assert_eq!(run(system.clone(), south.clone(), &[(7, "north"), (8, "south")]).0, ["ex-nj-north", "ex-nj-south"]);
+        assert_eq!(run(system.clone(), south.clone(), &[(8, "south")]).0, ["ex-nj-south"]);
+        assert_eq!(run(system, south.clone(), &[(7, "north")]).0, ["ex-nj-north"]);
         // None for the system as a whole: only what south heard goes.
         assert_eq!(run(Value::Null, south.clone(), &[(7, "north")]), (vec![], vec![]), "no system settings: the system isn't uploaded at all");
         assert_eq!(run(json!({}), south, &[(7, "north")]), (vec![], vec![Outcome::Skipped]));
@@ -434,28 +479,5 @@ mod tests {
         let bad = testing::run::<AlertPage>([hello(&dir, &url, json!({ "system": system, "apiKey": "not-the-key" })), HostMessage::CallConcluded(call)]);
         println!("{:?}", bad.results());
         assert_eq!(bad.results()[0].1, Outcome::Failed, "{:?}", bad.results());
-    }
-
-    #[test]
-    fn a_system_can_use_another_address() {
-        let (dir, main, other) = (testing::temp_dir("alertpage"), alertpage(), alertpage());
-        let mut h = testing::hello(&dir, json!({ "url": url(&main) }));
-        h.systems[0].config = json!({ "system": "ap-nj-one", "apiKey": "good" });
-        h.systems.push(SystemInfo {
-            index: 1,
-            short_name: "sys2".into(),
-            kind: SystemKind::P25,
-            config: json!({ "system": "ap-nj-two", "apiKey": "good" }),
-            settings: json!({ "url": url(&other) }),
-            ..Default::default()
-        });
-        let out = testing::run::<AlertPage>([
-            HostMessage::Hello(h),
-            HostMessage::CallConcluded(testing::call(&dir, "sys1", 101)),
-            HostMessage::CallConcluded(testing::call(&dir, "sys2", 202)),
-        ]);
-        assert!(out.results().iter().all(|r| r.1 == Outcome::Ok), "{:?}", out.results());
-        assert_eq!(main.requests().iter().map(|r| text(r, "system")).collect::<Vec<_>>(), ["ap-nj-one"]);
-        assert_eq!(other.requests().iter().map(|r| text(r, "system")).collect::<Vec<_>>(), ["ap-nj-two"]);
     }
 }

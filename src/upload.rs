@@ -65,24 +65,28 @@ impl Uploader {
             .finish();
         let mut resp = match self.agent.post(&self.url).header("Content-Type", &content_type).send(&body[..]) {
             Ok(r) => r,
-            Err(e) => return Attempt::Retry(e.to_string()),
+            // Not the error's own words: they name the server.
+            Err(ureq::Error::Timeout(_)) => return Attempt::Retry("AlertPage didn't answer in time".into()),
+            Err(_) => return Attempt::Retry("couldn't reach AlertPage".into()),
         };
         let status = resp.status().as_u16();
         let header = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let (retry_after, content_type) = (header("retry-after"), header("content-type").unwrap_or_default());
+        let retry_after = header("retry-after");
         let text = resp.body_mut().read_to_string().unwrap_or_default();
-        outcome(u.system, status, retry_after.as_deref(), &content_type, &text)
+        outcome(u.system, status, retry_after.as_deref(), &text)
     }
 }
 
-/// The call's name without its folder or extension (`101-1700000101_851012500`), as upload.sh's
-/// `filename_only`: the name of the files it sends, and what file.php hands its import script.
+/// The call's name without its folder or extension (`101-1700000101_851012500`): the name of the
+/// files it sends, and `filename_only`, as Trunk Recorder's upload script sent them.
 pub fn filename_only(call: &ConcludedCall) -> String {
     let from = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty());
     from(&call.files.json).or_else(|| from(Path::new(&call.path))).unwrap_or_else(|| "call".into())
 }
 
-fn outcome(system: &str, status: u16, retry_after: Option<&str>, content_type: &str, text: &str) -> Attempt {
+/// What its answer makes of a try. What the card and log show never repeats the server's address
+/// or its own words (a PHP warning names its files): only what it means.
+fn outcome(system: &str, status: u16, retry_after: Option<&str>, text: &str) -> Attempt {
     // (Checked first: PHP notices can come before it.)
     if (200..300).contains(&status) && text.contains("Call imported successfully") {
         return Attempt::Done { url: String::new() };
@@ -92,18 +96,13 @@ fn outcome(system: &str, status: u16, retry_after: Option<&str>, content_type: &
     }
     // Its own trouble: the call is fine, so it's tried again.
     if text.contains("Could not open the system file") {
-        return Attempt::Retry("AlertPage couldn't open its system file".into());
+        return Attempt::Retry("AlertPage had a problem on its side".into());
     }
-    let what: String = text.trim().lines().next().unwrap_or("").chars().take(200).collect();
-    if content_type.starts_with("text/html") && text.trim_start().starts_with('<') {
-        return Attempt::Fail(format!("HTTP {status}: a web page, not file.php's answer: check the upload address"));
-    }
-    let why = if what.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {what}") };
     if (200..300).contains(&status) {
-        // Answered, but not as file.php does.
-        return Attempt::Fail(format!("{why} (not file.php's answer: check the upload address)"));
+        // Answered, but not as it does.
+        return Attempt::Fail(format!("AlertPage answered unexpectedly (HTTP {status})"));
     }
-    Attempt::from_status(status, retry_after, why)
+    Attempt::from_status(status, retry_after, format!("AlertPage answered HTTP {status}"))
 }
 
 #[cfg(test)]
@@ -112,15 +111,16 @@ mod tests {
 
     #[test]
     fn responses() {
-        let ok = |t: &str| outcome("ap-x", 200, None, "text/html; charset=UTF-8", t);
+        let ok = |t: &str| outcome("ap-x", 200, None, t);
         assert!(matches!(ok("Call imported successfully."), Attempt::Done { .. }));
         assert!(matches!(ok("<br />\n<b>Notice</b>: ...<br />\nCall imported successfully."), Attempt::Done { .. }));
         assert!(matches!(ok("Bad API Key"), Attempt::Fail(m) if m.contains("API key")));
-        assert!(matches!(ok("Could not open the system file."), Attempt::Retry(_)));
-        assert!(matches!(ok("<!doctype html><html><body>Not here</body></html>"), Attempt::Fail(m) if m.contains("web page")));
-        assert!(matches!(ok("something else"), Attempt::Fail(m) if m.contains("upload address")));
-        assert!(matches!(outcome("ap-x", 500, None, "text/html", ""), Attempt::Retry(_)));
-        assert!(matches!(outcome("ap-x", 503, Some("30"), "", ""), Attempt::Wait(_, w) if w.as_secs() == 30));
-        assert!(matches!(outcome("ap-x", 404, None, "text/plain", "Not Found"), Attempt::Fail(_)));
+        assert!(matches!(ok("Could not open the system file."), Attempt::Retry(m) if !m.contains("file")));
+        assert!(matches!(ok("<!doctype html><html><body>Not here</body></html>"), Attempt::Fail(m) if m.contains("unexpectedly")));
+        // Its own words aren't repeated (a PHP warning names its files).
+        assert!(matches!(ok("Warning: fopen(/srv/secret.csv): failed"), Attempt::Fail(m) if !m.contains("secret")));
+        assert!(matches!(outcome("ap-x", 500, None, ""), Attempt::Retry(_)));
+        assert!(matches!(outcome("ap-x", 503, Some("30"), ""), Attempt::Wait(_, w) if w.as_secs() == 30));
+        assert!(matches!(outcome("ap-x", 404, None, "Not Found /srv/x"), Attempt::Fail(m) if m == "AlertPage answered HTTP 404"));
     }
 }

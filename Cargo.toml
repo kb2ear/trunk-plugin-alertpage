@@ -4,7 +4,7 @@
 name = "alertpage"
 version = "0.1.0"
 edition = "2024"
-description = "Uploads recorded calls to AlertPage, as its Trunk Recorder upload.sh does."
+description = "Uploads recorded calls to AlertPage."
 license = "MIT"
 repository = "https://github.com/kb2ear/trunk-plugin-alertpage"
 homepage = "https://alertpage.net"

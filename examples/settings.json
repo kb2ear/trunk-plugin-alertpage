@@ -1,4 +1,4 @@
 {
-  "config": { "url": "https://signal.alertpage.net/file.php" },
-  "systems": { "sys1": { "system": "ap-nj-example", "apiKey": "YOUR-ALERTPAGE-API-KEY" } }
+  "config": { "apiKey": "YOUR-ALERTPAGE-API-KEY" },
+  "systems": { "sys1": { "system": "ex-nj-county" } }
 }
