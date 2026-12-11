@@ -264,6 +264,7 @@ impl Plugin for AlertPage {
                 Some(f) if f.status == Status::Denied => {
                     host.warn(format!("{}: AlertPage declined its feed; untick Register and tick it again to ask again", r.short_name))
                 }
+                Some(f) if f.status == Status::Approved => host.info(format!("{}: approved as {}; waiting for it to become active", r.short_name, f.name)),
                 Some(_) => host.info(format!("{}: waiting for AlertPage to approve its feed", r.short_name)),
                 None => {}
             }
@@ -296,6 +297,7 @@ impl Plugin for AlertPage {
                 match feeds.lock().unwrap().get(&id) {
                     Some(f) if f.status == Status::Active => feed = Some((f.name.clone(), f.key.clone())),
                     Some(f) if f.status == Status::Denied => waiting = Some("AlertPage declined this feed"),
+                    Some(f) if f.status == Status::Approved => waiting = Some("approved; waiting for the feed to become active"),
                     Some(_) => waiting = Some("waiting for AlertPage to approve this feed"),
                     None => waiting = Some("waiting to register with AlertPage"),
                 }
@@ -720,6 +722,10 @@ mod tests {
         let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
         let f = &feeds_in(&dir)[&7];
         assert_eq!((f.status, f.name.as_str()), (Status::Approved, "ex-nj-middlesex"));
+        // Started again while approved: it says so, and its calls wait for that.
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), HostMessage::CallConcluded(testing::call(&dir, "sys1", 101))]);
+        assert!(out.logs().iter().any(|l| l.1.contains("approved as ex-nj-middlesex; waiting for it to become active")), "{:?}", out.logs());
+        assert_eq!(out.results()[0].2, "approved; waiting for the feed to become active");
         // 3. Active: the next start uploads as the feed, with its key.
         *r.state.lock().unwrap() = "active";
         let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
