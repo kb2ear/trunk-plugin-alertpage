@@ -13,6 +13,7 @@ For the plugin (Setup > **Plugins** > **AlertPage**):
 | Setting | |
 |---|---|
 | **API key** (`apiKey`) | The AlertPage API key for every system and site that doesn't set its own |
+| **Contact name**, **Contact email** | For systems that register with AlertPage: who AlertPage gets in touch with about them |
 
 For each system (its card, under **Plugins** > **AlertPage**):
 
@@ -22,7 +23,7 @@ For each system (its card, under **Plugins** > **AlertPage**):
 | **API key** (`apiKey`) | This system's own key. Empty: the plugin's |
 | **Talkgroups** | All, only some, or all but some |
 
-A system without an AlertPage system name isn't uploaded.
+A system without an AlertPage system name isn't uploaded, unless it registers (below).
 
 On a system with several sites, each site can have its own **AlertPage system** and **API key**
 in its row on the system's card; empty ones are the system's (in Trunk Recorder each site was a
@@ -32,6 +33,27 @@ own, and to the system's once when a site without its own heard it.
 A system name can only have letters, digits, `-` and `_`: AlertPage could never match another.
 
 The upload address is fixed in the plugin: no setting shows or changes it.
+
+## Registering a system with AlertPage
+
+A system with no AlertPage system yet can ask AlertPage for one: tick **Register with AlertPage**
+on its card and leave **AlertPage system** empty, give its **State** (`NJ`) and **County or
+area**, and, if it has them, its **RadioReference system** and **site**. The plugin's **Contact
+name** and **Contact email** go with the request.
+
+1. The plugin asks AlertPage for a feed at once, and keeps the request and its key in its data
+   folder (only its account can read the file).
+2. AlertPage reviews the request, and names the feed when it approves it.
+3. The plugin checks every 10 minutes. Once AlertPage says the feed is active, its calls upload
+   as that feed with that key: nothing to fill in.
+
+Until then its calls are skipped, and the card's **Why skipped** says *waiting for AlertPage to
+approve this feed*. The log says when it's approved and when it's active. If AlertPage declines
+it, the log says why, and the plugin stops asking; untick **Register** and tick it again to ask
+anew. Giving the system an **AlertPage system** name yourself always wins over registering.
+
+Sites of a multi-site system can still set their own **AlertPage system** and **API key**; the
+others upload as the registered feed.
 
 ## How it runs
 

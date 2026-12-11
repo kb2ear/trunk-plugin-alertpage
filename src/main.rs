@@ -2,9 +2,11 @@
 //! Trunk Recorder upload script did: the call's audio and JSON, with the system's AlertPage name
 //! and API key. The address is fixed: no setting shows or changes it.
 
+mod register;
 mod upload;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -13,10 +15,15 @@ use trunk_recorder_plugin::{
     Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Setup, System, TalkgroupFilter, Talkgroups, Topic, format,
 };
 
+use register::{Ask, Client, Registering, Registrar, Status};
 use upload::{Upload, Uploader};
 
 /// Where calls go: AlertPage's upload, fixed (it isn't a setting).
 const URL: &str = "https://signal.alertpage.net/file.php";
+/// Where a feed asks to be registered, beside it.
+const REGISTER: &str = "register.php";
+/// How often a waiting feed is checked on.
+const CHECK_EVERY: Duration = Duration::from_secs(600);
 
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -26,10 +33,22 @@ struct Config {
     /// The AlertPage API key for every system and site that doesn't set its own.
     #[schemars(extend("x-secret" = true))]
     api_key: String,
-    /// (Tests only: a stand-in server. Not in a release build, nor in any form.)
+    /// Contact name
+    ///
+    /// For systems that register with AlertPage: who AlertPage gets in touch with about them.
+    contact_name: String,
+    /// Contact email
+    ///
+    /// For systems that register with AlertPage.
+    #[schemars(email)]
+    contact_email: String,
+    /// (Tests only: a stand-in server, and how often to check. Not in a release build, nor in any form.)
     #[cfg(test)]
     #[schemars(skip)]
     url: String,
+    #[cfg(test)]
+    #[schemars(skip)]
+    check_ms: u64,
 }
 
 fn url_of(c: &Config) -> &str {
@@ -41,14 +60,27 @@ fn url_of(c: &Config) -> &str {
     URL
 }
 
+fn register_url(c: &Config) -> String {
+    let url = url_of(c);
+    format!("{}/{REGISTER}", url.rsplit_once('/').map_or(url, |(base, _)| base))
+}
+
+fn check_every(c: &Config) -> Duration {
+    #[cfg(test)]
+    if c.check_ms > 0 {
+        return Duration::from_millis(c.check_ms);
+    }
+    let _ = c;
+    CHECK_EVERY
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct SystemConfig {
     /// AlertPage system
     ///
     /// The system's name at AlertPage, like `ex-nj-county` or `ex-oh-county` (`ex-<state>-…`).
-    /// Leave it empty to not upload this system.
-    #[schemars(extend("x-required" = true))]
+    /// Leave it empty to not upload this system, or to register it with AlertPage (below).
     system: String,
     /// API key
     ///
@@ -58,6 +90,47 @@ struct SystemConfig {
     // The talkgroups to upload: a menu, and the lists it asks for.
     #[serde(flatten)]
     talkgroups: Talkgroups,
+    /// Register with AlertPage
+    ///
+    /// No AlertPage system yet: ask AlertPage for one. AlertPage names it when it approves it,
+    /// and uploads start then. Needs the contact on the plugin's settings.
+    register: bool,
+    /// State
+    ///
+    /// For registering: the state the system is in, by its two-letter code (`NJ`).
+    state: String,
+    /// County or area
+    ///
+    /// For registering: the county or area it covers.
+    area: String,
+    /// RadioReference system
+    ///
+    /// For registering: its RadioReference system id, if it has one.
+    rr_system: Option<u32>,
+    /// RadioReference site
+    ///
+    /// For registering: its RadioReference site id, if it has one.
+    rr_site: Option<u32>,
+}
+
+/// Whether a system registers: asked to, with no AlertPage system name of its own.
+fn registers(c: &SystemConfig) -> bool {
+    c.register && c.system.trim().is_empty()
+}
+
+/// What a registering system needs, said at start.
+fn check_register(what: &str, c: &SystemConfig, plugin: &Config) -> Result<(), String> {
+    if plugin.contact_name.trim().is_empty() || !plugin.contact_email.contains('@') {
+        return Err(format!("To register {what} with AlertPage, add a contact name and email to the plugin's settings."));
+    }
+    let state = c.state.trim();
+    if state.len() != 2 || !state.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return Err(format!("To register {what}, give its state's two-letter code (NJ)."));
+    }
+    if c.area.trim().is_empty() {
+        return Err(format!("To register {what}, give the county or area it covers."));
+    }
+    Ok(())
 }
 
 /// A system's (or a site's) AlertPage system name and API key (its own, else the plugin's
@@ -87,12 +160,15 @@ fn check_name(what: &str, c: &SystemConfig, global: &str) -> Result<(), String> 
 /// What a system's calls go with.
 struct Target {
     filter: TalkgroupFilter,
+    /// It uploads as the feed it registered (by system id), once that's active.
+    feed: Option<u32>,
     /// The system, with its settings and its sites' ([`System::targets`]).
     system: System<Config, SystemConfig>,
 }
 
 struct AlertPage {
     queue: CallQueue,
+    registrar: Option<Registrar>,
 }
 
 impl Plugin for AlertPage {
@@ -117,35 +193,87 @@ impl Plugin for AlertPage {
         let uploader = Uploader::new(url_of(&setup.config));
         let global = setup.config.api_key.trim().to_string();
         let mut targets = HashMap::new();
+        let mut registering = Vec::new();
+        let hostname = register::hostname();
         for s in setup.systems {
             let Some(c) = &s.config else { continue };
-            check_name(&s.short_name, c, &global)?;
+            let feed = registers(c).then_some(s.id);
+            if feed.is_some() {
+                check_register(&s.short_name, c, &setup.config)?;
+            } else {
+                check_name(&s.short_name, c, &global)?;
+            }
             for site in &s.sites {
                 if let Some(sc) = &site.config {
                     check_name(&format!("{}'s site {}", s.short_name, site.name), sc, &global)?;
                 }
             }
             let sites: Vec<(&str, &str)> = s.sites.iter().filter_map(|t| Some((t.name.as_str(), node(t.config.as_ref()?, &global)?.0))).collect();
-            if node(c, &global).is_none() && sites.is_empty() {
+            if node(c, &global).is_none() && sites.is_empty() && feed.is_none() {
                 continue;
             }
             let filter = c.talkgroups.filter_for(&s.short_name)?;
             let filtered = if filter.is_empty() { String::new() } else { format!(", talkgroups: {}", filter.describe()) };
-            match node(c, &global) {
-                Some((system, _)) => host.info(format!("uploading {} as {system}{filtered}", s.short_name)),
-                None => host.info(format!("uploading {} only from its sites with an AlertPage system of their own{filtered}", s.short_name)),
+            match (node(c, &global), feed) {
+                (Some((system, _)), _) => host.info(format!("uploading {} as {system}{filtered}", s.short_name)),
+                (None, Some(_)) => host.info(format!("uploading {} as the feed it registers with AlertPage{filtered}", s.short_name)),
+                (None, None) => host.info(format!("uploading {} only from its sites with an AlertPage system of their own{filtered}", s.short_name)),
             }
             for (site, system) in &sites {
                 host.info(format!("uploading {}'s site {site} as {system}", s.short_name));
             }
-            targets.insert(s.short_name.clone(), Target { filter, system: s });
+            if feed.is_some() {
+                registering.push(Registering {
+                    id: s.id,
+                    short_name: s.short_name.clone(),
+                    ask: Ask {
+                        contact_name: setup.config.contact_name.trim().into(),
+                        contact_email: setup.config.contact_email.trim().into(),
+                        state: c.state.trim().to_uppercase(),
+                        area: c.area.trim().into(),
+                        rr_system: c.rr_system,
+                        rr_site: c.rr_site,
+                        hostname: hostname.clone(),
+                        trunkpro_version: setup.host.version.clone(),
+                        short_name: s.short_name.clone(),
+                        system_kind: serde_json::to_value(s.kind).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+                        system_label: s.name.clone(),
+                    },
+                });
+            }
+            targets.insert(s.short_name.clone(), Target { filter, feed, system: s });
         }
         if targets.is_empty() {
-            return Err("Add an AlertPage system name to the systems you want to upload.".into());
+            return Err("Add an AlertPage system name to the systems you want to upload, or register them with AlertPage.".into());
         }
         if !has_m4a {
             host.info("no M4A encoder: uploading WAV");
         }
+
+        // The feeds registered: those of systems that no longer register are forgotten
+        // (ticking Register again asks anew).
+        let mut feeds = register::load(&setup.data_dir);
+        let before = feeds.len();
+        feeds.retain(|id, _| registering.iter().any(|r| r.id == *id));
+        if feeds.len() != before {
+            let _ = register::save(&setup.data_dir, &feeds);
+        }
+        for r in &registering {
+            match feeds.get(&r.id) {
+                Some(f) if f.status == Status::Active => host.info(format!("{}: registered as {}", r.short_name, f.name)),
+                Some(f) if f.status == Status::Denied => {
+                    host.warn(format!("{}: AlertPage declined its feed; untick Register and tick it again to ask again", r.short_name))
+                }
+                Some(_) => host.info(format!("{}: waiting for AlertPage to approve its feed", r.short_name)),
+                None => {}
+            }
+        }
+        let feeds = Arc::new(Mutex::new(feeds));
+        let registrar = (!registering.is_empty()).then(|| {
+            let client = Client::new(&register_url(&setup.config));
+            Registrar::start(host.clone(), client, setup.data_dir.clone(), feeds.clone(), registering, check_every(&setup.config))
+        });
+
         let opts = QueueOptions { noun: "upload", endpoint: Some("AlertPage".into()), ..QueueOptions::saved_in(&setup.data_dir) };
         let log = host.clone();
         let queue = CallQueue::start(host, opts, move |call: &ConcludedCall| {
@@ -161,19 +289,31 @@ impl Plugin for AlertPage {
                 log.info(format!("{}: talkgroup {} isn't uploaded (talkgroup filter)", call.path, call.call.talkgroup));
                 return Attempt::Skip("talkgroup filter".into());
             }
+            // A registering system's feed: where its calls go, where a site has none of its own.
+            let mut feed: Option<(String, String)> = None;
+            let mut waiting: Option<&str> = None;
+            if let Some(id) = t.feed {
+                match feeds.lock().unwrap().get(&id) {
+                    Some(f) if f.status == Status::Active => feed = Some((f.name.clone(), f.key.clone())),
+                    Some(f) if f.status == Status::Denied => waiting = Some("AlertPage declined this feed"),
+                    Some(_) => waiting = Some("waiting for AlertPage to approve this feed"),
+                    None => waiting = Some("waiting to register with AlertPage"),
+                }
+            }
             // Each AlertPage system the sites that heard it send to, once.
-            let mut nodes: Vec<(&str, &str)> = Vec::new();
+            let mut nodes: Vec<(String, String)> = Vec::new();
             for d in t.system.targets(&call.call) {
-                if let Some(n) = node(d.config, &global).filter(|n| !nodes.contains(n)) {
+                let n = node(d.config, &global).map(|(s, k)| (s.to_string(), k.to_string())).or_else(|| feed.clone());
+                if let Some(n) = n.filter(|n| !nodes.contains(n)) {
                     nodes.push(n);
                 }
             }
             if nodes.is_empty() {
-                return Attempt::Skip("none of the sites that heard it has an AlertPage system".into());
+                return Attempt::Skip(waiting.unwrap_or("none of the sites that heard it has an AlertPage system").into());
             }
-            Attempt::together(nodes.into_iter().map(|(system, api_key)| uploader.upload(&Upload { system, api_key, call })))
+            Attempt::together(nodes.iter().map(|(system, api_key)| uploader.upload(&Upload { system, api_key, call })))
         });
-        Ok(AlertPage { queue })
+        Ok(AlertPage { queue, registrar })
     }
 
     fn call_concluded(&mut self, call: ConcludedCall) {
@@ -181,6 +321,9 @@ impl Plugin for AlertPage {
     }
 
     fn shutdown(&mut self, grace: Duration) {
+        if let Some(r) = self.registrar.as_mut() {
+            r.stop();
+        }
         self.queue.shutdown(grace);
     }
 }
@@ -259,7 +402,7 @@ mod tests {
         assert!(m.site_overrides.iter().all(|k| m.system_config.as_ref().unwrap()["properties"].get(k).is_some()));
         // Nothing in the settings forms names the upload address or upload.sh.
         let forms = serde_json::to_string(&(&m.config, &m.system_config, &m.description)).unwrap();
-        for word in ["file.php", "upload.sh", "signal.alertpage.net"] {
+        for word in ["file.php", "upload.sh", "signal.alertpage.net", "register.php"] {
             assert!(!forms.contains(word), "{word} in {forms}");
         }
     }
@@ -462,6 +605,224 @@ mod tests {
         // None for the system as a whole: only what south heard goes.
         assert_eq!(run(Value::Null, south.clone(), &[(7, "north")]), (vec![], vec![]), "no system settings: the system isn't uploaded at all");
         assert_eq!(run(json!({}), south, &[(7, "north")]), (vec![], vec![Outcome::Skipped]));
+    }
+
+    /// AlertPage, registrations included: `register.php` answers as the server does, its
+    /// requests' status set by the test; `file.php` takes the key it handed out.
+    struct Registry {
+        server: MockServer,
+        /// What status answers: "pending", "denied", "approved", "active", "gone".
+        state: Arc<Mutex<&'static str>>,
+    }
+
+    fn registry() -> Registry {
+        let state = Arc::new(Mutex::new("pending"));
+        let st = state.clone();
+        let server = MockServer::start(move |req: &Request| {
+            let f = |k: &str| req.form_field(k).map(|v| String::from_utf8(v).unwrap()).unwrap_or_default();
+            // send_form bodies are urlencoded: read them too.
+            let form: HashMap<String, String> = url_form(&req.body);
+            let get = |k: &str| form.get(k).cloned().unwrap_or_else(|| f(k));
+            match req.path.as_str() {
+                "/register.php" => match get("action").as_str() {
+                    "register" => (200, json!({ "id": "req1", "key": "feed-key-1", "status": "pending" }).to_string()),
+                    "status" if get("id") == "req1" && get("key") == "feed-key-1" => match *st.lock().unwrap() {
+                        "pending" => (200, json!({ "status": "pending" }).to_string()),
+                        "denied" => (200, json!({ "status": "denied", "reason": "Already covered" }).to_string()),
+                        "approved" => (200, json!({ "status": "approved", "system": "ex-nj-middlesex", "active": false }).to_string()),
+                        "active" => (200, json!({ "status": "approved", "system": "ex-nj-middlesex", "active": true }).to_string()),
+                        _ => (404, json!({ "error": "no such request" }).to_string()),
+                    },
+                    "status" => (404, json!({ "error": "no such request" }).to_string()),
+                    _ => (400, json!({ "error": "unknown action" }).to_string()),
+                },
+                "/file.php" if text_of(req, "apikey") == "feed-key-1" && text_of(req, "system") == "ex-nj-middlesex" => {
+                    (200, "Call imported successfully.".into())
+                }
+                "/file.php" => (200, "Bad API Key".into()),
+                _ => (404, "Not Found".into()),
+            }
+        });
+        Registry { server, state }
+    }
+
+    fn url_form(body: &[u8]) -> HashMap<String, String> {
+        let dec = |s: &str| {
+            let s = s.replace('+', " ");
+            let mut out = Vec::new();
+            let b = s.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' && i + 2 < b.len() {
+                    out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(b'?'));
+                    i += 3;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        String::from_utf8_lossy(body).split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (dec(k), dec(v))).collect()
+    }
+
+    fn text_of(req: &Request, name: &str) -> String {
+        req.form_field(name).map(|v| String::from_utf8(v).unwrap()).unwrap_or_default()
+    }
+
+    /// The plugin's settings for registering, against `r`.
+    fn reg_config(r: &Registry) -> Value {
+        json!({ "url": url(&r.server), "contactName": "Test Person", "contactEmail": "t@example.com", "checkMs": 20 })
+    }
+
+    fn reg_system() -> Value {
+        json!({ "register": true, "state": "nj", "area": "Middlesex County", "rrSystem": 712, "rrSite": 810 })
+    }
+
+    fn reg_hello(dir: &std::path::Path, config: Value, system: Value) -> HostMessage {
+        let mut h = testing::hello(dir, config);
+        h.systems[0].id = 7;
+        h.systems[0].short_name = "sys1".into();
+        h.systems[0].config = system;
+        HostMessage::Hello(h)
+    }
+
+    fn feeds_in(dir: &std::path::Path) -> register::Feeds {
+        register::load(&dir.join("data"))
+    }
+
+    #[test]
+    fn a_system_registers_then_uploads_as_its_feed_once_active() {
+        let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
+        // 1. It asks, with what AlertPage needs to decide; its calls wait meanwhile.
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), HostMessage::CallConcluded(testing::call(&dir, "sys1", 101))]);
+        assert!(out.ready(), "{:?}", out.messages);
+        let asked: Vec<HashMap<String, String>> = r.server.requests().iter().filter(|q| q.path == "/register.php").map(|q| url_form(&q.body)).collect();
+        let first = &asked[0];
+        assert_eq!(first["action"], "register");
+        assert_eq!((first["contact_name"].as_str(), first["contact_email"].as_str()), ("Test Person", "t@example.com"));
+        assert_eq!((first["state"].as_str(), first["area"].as_str()), ("NJ", "Middlesex County"));
+        assert_eq!((first["rr_system"].as_str(), first["rr_site"].as_str()), ("712", "810"));
+        assert_eq!((first["short_name"].as_str(), first["system_kind"].as_str()), ("sys1", "p25"));
+        assert_eq!(first["plugin_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(out.results()[0].1, Outcome::Skipped, "{:?}", out.results());
+        assert!(out.results()[0].2.contains("AlertPage"), "{:?}", out.results());
+        let f = &feeds_in(&dir)[&7];
+        assert_eq!((f.id.as_str(), f.key.as_str(), f.status), ("req1", "feed-key-1", Status::Pending));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("data/feeds.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "it holds keys");
+        }
+        // 2. Approved but not active yet: still waiting, with its name kept.
+        *r.state.lock().unwrap() = "approved";
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        let f = &feeds_in(&dir)[&7];
+        assert_eq!((f.status, f.name.as_str()), (Status::Approved, "ex-nj-middlesex"));
+        // 3. Active: the next start uploads as the feed, with its key.
+        *r.state.lock().unwrap() = "active";
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        assert!(out.logs().iter().any(|l| l.1.contains("the feed is active: uploading as ex-nj-middlesex")), "{:?}", out.logs());
+        let checks = r.server.requests().iter().filter(|q| q.path == "/register.php").count();
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), HostMessage::CallConcluded(testing::call(&dir, "sys1", 101))]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
+        let sent = r.server.requests().into_iter().rfind(|q| q.path == "/file.php").unwrap();
+        assert_eq!((text_of(&sent, "system").as_str(), text_of(&sent, "apikey").as_str()), ("ex-nj-middlesex", "feed-key-1"));
+        // Active: it no longer checks.
+        assert_eq!(r.server.requests().iter().filter(|q| q.path == "/register.php").count(), checks);
+        // What the card and log show doesn't name the server.
+        let shown = format!("{:?} {:?}", out.logs(), out.results());
+        assert!(!shown.contains("register.php") && !shown.contains("127.0.0.1"), "{shown}");
+    }
+
+    #[test]
+    fn a_declined_feed_says_so_and_stops_asking() {
+        let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        *r.state.lock().unwrap() = "denied";
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        assert!(out.logs().iter().any(|l| l.1.contains("declined the feed: Already covered")), "{:?}", out.logs());
+        let f = &feeds_in(&dir)[&7];
+        assert_eq!(f.status, Status::Denied);
+        let asked = r.server.requests().len();
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), HostMessage::CallConcluded(testing::call(&dir, "sys1", 101))]);
+        assert_eq!(out.results()[0], (out.results()[0].0.clone(), Outcome::Skipped, "AlertPage declined this feed".into(), String::new()));
+        assert_eq!(r.server.requests().len(), asked, "declined: it doesn't ask again by itself");
+    }
+
+    #[test]
+    fn a_request_alertpage_forgot_is_asked_again() {
+        let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        let client = Client::new(&register_url(&serde_json::from_value(reg_config(&r)).unwrap()));
+        let mut f = feeds_in(&dir)[&7].clone();
+        f.key = "not-its-key".into();
+        assert_eq!(client.check(&f), Ok(register::Checked::Gone));
+    }
+
+    #[test]
+    fn unticking_register_forgets_the_feed() {
+        let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        assert!(feeds_in(&dir).contains_key(&7));
+        let mut config = reg_config(&r);
+        config["apiKey"] = json!("good");
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, config, json!({ "system": "ex-nj-by-hand" }))]);
+        assert!(feeds_in(&dir).is_empty());
+    }
+
+    #[test]
+    fn registering_needs_a_contact_state_and_area() {
+        let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
+        let check = |config: Value, system: Value, want: &str| {
+            let out = testing::run::<AlertPage>([reg_hello(&dir, config, system.clone())]);
+            assert_eq!(out.exit_code, EXIT_CONFIG, "{system}");
+            let msg = out.status().unwrap().1;
+            assert!(msg.contains(want), "{system}: {msg}");
+        };
+        check(json!({ "url": url(&r.server) }), reg_system(), "contact name and email");
+        let mut sys = reg_system();
+        sys["state"] = json!("New Jersey");
+        check(reg_config(&r), sys, "two-letter code");
+        let mut sys = reg_system();
+        sys["area"] = json!(" ");
+        check(reg_config(&r), sys, "county or area");
+        assert!(r.server.requests().is_empty(), "nothing asked with incomplete settings");
+    }
+
+    #[test]
+    fn a_system_name_given_by_hand_wins_over_register() {
+        let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
+        let mut config = reg_config(&r);
+        config["apiKey"] = json!("feed-key-1");
+        let mut sys = reg_system();
+        sys["system"] = json!("ex-nj-middlesex");
+        let out = testing::run::<AlertPage>([reg_hello(&dir, config, sys), HostMessage::CallConcluded(testing::call(&dir, "sys1", 101))]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
+        assert!(r.server.requests().iter().all(|q| q.path != "/register.php"));
+    }
+
+    /// Registering against a real server, a step at a time, when asked (it registers a test feed):
+    /// `ALERTPAGE_URL=…/file.php ALERTPAGE_DIR=<a folder kept between steps> [ALERTPAGE_CALL=1]
+    /// cargo test live_register -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_register() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let dir = std::path::PathBuf::from(var("ALERTPAGE_DIR"));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let config = json!({ "url": var("ALERTPAGE_URL"), "contactName": "Live Test", "contactEmail": "live@example.com", "checkMs": 50 });
+        let mut msgs = vec![reg_hello(&dir, config, reg_system())];
+        if std::env::var("ALERTPAGE_CALL").is_ok() {
+            msgs.push(HostMessage::CallConcluded(testing::call(&dir, "sys1", 101)));
+        }
+        let out = testing::run::<AlertPage>(msgs);
+        for (_, l) in out.logs() {
+            println!("log: {l}");
+        }
+        println!("results: {:?}", out.results());
+        println!("feed: {:?}", feeds_in(&dir).get(&7));
     }
 
     /// Against a real file.php, when asked (it uploads a test call):

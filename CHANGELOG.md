@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0]
+
+- **Register a system with AlertPage.** A system with no AlertPage system name can tick
+  **Register with AlertPage** and give its state, county or area and RadioReference ids; the
+  plugin's new **Contact name** and **Contact email** go with the request. The plugin asks
+  AlertPage for a feed, keeps the request and the feed's key in its data folder, checks every
+  10 minutes, and uploads as the feed AlertPage names once it's active. Until then its calls are
+  skipped as *waiting for AlertPage to approve this feed*; a declined feed says why.
+- **AlertPage system** is no longer marked required on a system's card (a registering system
+  leaves it empty). Settings from 0.1.0 carry over unchanged.
+
 ## [0.1.0]
 
 - First release: uploads each recorded call to AlertPage as its Trunk Recorder upload script did:
