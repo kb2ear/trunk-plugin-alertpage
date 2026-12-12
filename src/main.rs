@@ -7,7 +7,7 @@ mod upload;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -243,6 +243,15 @@ impl Plugin for AlertPage {
             }
             targets.insert(s.short_name.clone(), Target { filter, feed, system: s });
         }
+        // The feeds registered: those of systems that no longer register are forgotten
+        // (ticking Register again asks anew), even when
+        // nothing is left to upload.
+        let mut feeds = register::load(&setup.data_dir);
+        let before = feeds.len();
+        feeds.retain(|id, _| registering.iter().any(|r| r.id == *id));
+        if feeds.len() != before {
+            let _ = register::save(&setup.data_dir, &feeds);
+        }
         if targets.is_empty() {
             return Err("Add an AlertPage system name to the systems you want to upload, or register them with AlertPage.".into());
         }
@@ -250,26 +259,28 @@ impl Plugin for AlertPage {
             host.info("no M4A encoder: uploading WAV");
         }
 
-        // The feeds registered: those of systems that no longer register are forgotten
-        // (ticking Register again asks anew).
-        let mut feeds = register::load(&setup.data_dir);
-        let before = feeds.len();
-        feeds.retain(|id, _| registering.iter().any(|r| r.id == *id));
-        if feeds.len() != before {
-            let _ = register::save(&setup.data_dir, &feeds);
-        }
         for r in &registering {
             match feeds.get(&r.id) {
                 Some(f) if f.status == Status::Active => host.info(format!("{}: registered as {}", r.short_name, f.name)),
                 Some(f) if f.status == Status::Denied => {
                     host.warn(format!("{}: AlertPage declined its feed; untick Register and tick it again to ask again", r.short_name))
                 }
+                Some(f) if f.status == Status::Revoked => host.warn(format!(
+                    "{}: AlertPage revoked its feed {}{}; untick Register and tick it again to ask again",
+                    r.short_name,
+                    f.name,
+                    register::because(&f.reason)
+                )),
                 Some(f) if f.status == Status::Approved => host.info(format!("{}: approved as {}; waiting for it to become active", r.short_name, f.name)),
                 Some(_) => host.info(format!("{}: waiting for AlertPage to approve its feed", r.short_name)),
                 None => {}
             }
         }
         let feeds = Arc::new(Mutex::new(feeds));
+        // Asks how an active feed stands when its key is refused: at most once a check period each.
+        let checker = (!registering.is_empty()).then(|| Client::new(&register_url(&setup.config)));
+        let (every, dir) = (check_every(&setup.config), setup.data_dir.clone());
+        let rechecked: Mutex<HashMap<u32, Instant>> = Mutex::new(HashMap::new());
         let registrar = (!registering.is_empty()).then(|| {
             let client = Client::new(&register_url(&setup.config));
             Registrar::start(host.clone(), client, setup.data_dir.clone(), feeds.clone(), registering, check_every(&setup.config))
@@ -297,6 +308,7 @@ impl Plugin for AlertPage {
                 match feeds.lock().unwrap().get(&id) {
                     Some(f) if f.status == Status::Active => feed = Some((f.name.clone(), f.key.clone())),
                     Some(f) if f.status == Status::Denied => waiting = Some("AlertPage declined this feed"),
+                    Some(f) if f.status == Status::Revoked => waiting = Some("AlertPage revoked this feed"),
                     Some(f) if f.status == Status::Approved => waiting = Some("approved; waiting for the feed to become active"),
                     Some(_) => waiting = Some("waiting for AlertPage to approve this feed"),
                     None => waiting = Some("waiting to register with AlertPage"),
@@ -323,7 +335,28 @@ impl Plugin for AlertPage {
             if nodes.is_empty() {
                 return Attempt::Skip(waiting.unwrap_or("none of the sites that heard it has an AlertPage system").into());
             }
-            Attempt::together(nodes.iter().map(|(system, api_key)| uploader.upload(&Upload { system, api_key, call })))
+            let mut tries: Vec<Attempt> = nodes.iter().map(|(system, api_key)| uploader.upload(&Upload { system, api_key, call })).collect();
+            // The feed it registered refused: revoked? Then it's not uploaded as that feed again.
+            if let (Some(id), Some(mine), Some(client)) = (t.feed, feed.as_ref(), checker.as_ref()) {
+                let refused = nodes.iter().zip(&tries).any(|(n, a)| n == mine && upload::refused_key(a));
+                let due = refused && {
+                    let mut last = rechecked.lock().unwrap();
+                    let due = last.get(&id).is_none_or(|at| at.elapsed() >= every);
+                    if due {
+                        last.insert(id, Instant::now());
+                    }
+                    due
+                };
+                let now = due.then(|| register::recheck(&log, client, &dir, &feeds, id, &call.call.short_name)).flatten();
+                if now.is_some_and(|f| f.status == Status::Revoked) {
+                    for (n, a) in nodes.iter().zip(tries.iter_mut()) {
+                        if n == mine {
+                            *a = Attempt::Skip("AlertPage revoked this feed".into());
+                        }
+                    }
+                }
+            }
+            Attempt::together(tries)
         });
         Ok(AlertPage { queue, registrar })
     }
@@ -623,7 +656,8 @@ mod tests {
     /// requests' status set by the test; `file.php` takes the key it handed out.
     struct Registry {
         server: MockServer,
-        /// What status answers: "pending", "denied", "approved", "active", "gone".
+        /// What status answers: "pending", "denied", "approved", "active", "gone", "revoked", or
+        /// "unpulled" (active, but file.php doesn't take the key yet).
         state: Arc<Mutex<&'static str>>,
     }
 
@@ -642,13 +676,18 @@ mod tests {
                         "pending" => (200, json!({ "status": "pending" }).to_string()),
                         "denied" => (200, json!({ "status": "denied", "reason": "Already covered" }).to_string()),
                         "approved" => (200, json!({ "status": "approved", "system": "ex-nj-middlesex", "active": false }).to_string()),
-                        "active" => (200, json!({ "status": "approved", "system": "ex-nj-middlesex", "active": true }).to_string()),
+                        "active" | "unpulled" => (200, json!({ "status": "approved", "system": "ex-nj-middlesex", "active": true }).to_string()),
+                        "revoked" => (200, json!({ "status": "revoked", "reason": "Feed retired" }).to_string()),
                         _ => (404, json!({ "error": "no such request" }).to_string()),
                     },
                     "status" => (404, json!({ "error": "no such request" }).to_string()),
                     _ => (400, json!({ "error": "unknown action" }).to_string()),
                 },
-                "/file.php" if text_of(req, "apikey") == "feed-key-1" && text_of(req, "system") == "ex-nj-middlesex" => {
+                "/file.php"
+                    if text_of(req, "apikey") == "feed-key-1"
+                        && text_of(req, "system") == "ex-nj-middlesex"
+                        && !matches!(*st.lock().unwrap(), "revoked" | "gone" | "unpulled") =>
+                {
                     (200, "Call imported successfully.".into())
                 }
                 "/file.php" => (200, "Bad API Key".into()),
@@ -792,6 +831,88 @@ mod tests {
         // What the card and log show doesn't name the server.
         let shown = format!("{:?} {:?}", out.logs(), out.results());
         assert!(!shown.contains("register.php") && !shown.contains("127.0.0.1"), "{shown}");
+    }
+
+    /// Registered and active (two starts: asked, then found active).
+    fn active_feed(r: &Registry) -> std::path::PathBuf {
+        let dir = testing::temp_dir("alertpage-reg");
+        *r.state.lock().unwrap() = "active";
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(r), reg_system())]);
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(r), reg_system())]);
+        assert_eq!(feeds_in(&dir)[&7].status, Status::Active);
+        dir
+    }
+
+    fn checks(r: &Registry) -> usize {
+        r.server.requests().iter().filter(|q| q.path == "/register.php").count()
+    }
+
+    fn uploads(r: &Registry) -> usize {
+        r.server.requests().iter().filter(|q| q.path == "/file.php").count()
+    }
+
+    #[test]
+    fn a_revoked_feed_finds_out_when_refused_and_stops_uploading() {
+        let r = registry();
+        let dir = active_feed(&r);
+        let call = || HostMessage::CallConcluded(testing::call(&dir, "sys1", 101));
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), call()]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
+
+        // Revoked: the next upload is refused, so it asks, and learns why.
+        *r.state.lock().unwrap() = "revoked";
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), call()]);
+        assert_eq!(out.results()[0].1, Outcome::Skipped, "{:?}", out.results());
+        assert_eq!(out.results()[0].2, "AlertPage revoked this feed");
+        assert!(
+            out.logs().iter().any(|l| l.1 == "sys1: AlertPage revoked the feed ex-nj-middlesex: Feed retired; not uploading it any more"),
+            "{:?}",
+            out.logs()
+        );
+        let f = &feeds_in(&dir)[&7];
+        assert_eq!((f.status, f.reason.as_str(), f.name.as_str()), (Status::Revoked, "Feed retired", "ex-nj-middlesex"));
+
+        // From then on: said at start, and nothing sent or asked.
+        let (asked, sent) = (checks(&r), uploads(&r));
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), call(), call()]);
+        assert!(out.logs().iter().any(|l| l.1.contains("revoked its feed ex-nj-middlesex: Feed retired; untick Register")), "{:?}", out.logs());
+        assert!(out.results().iter().all(|x| x.1 == Outcome::Skipped && x.2 == "AlertPage revoked this feed"), "{:?}", out.results());
+        assert_eq!((checks(&r), uploads(&r)), (asked, sent));
+        let shown = format!("{:?} {:?}", out.logs(), out.results());
+        assert!(!shown.contains("register.php") && !shown.contains("127.0.0.1"), "{shown}");
+
+        // Ticking Register again asks anew.
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), json!({}))]);
+        *r.state.lock().unwrap() = "pending";
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        assert_eq!(feeds_in(&dir)[&7].status, Status::Pending);
+    }
+
+    #[test]
+    fn a_feed_alertpage_forgot_is_taken_as_revoked() {
+        let r = registry();
+        let dir = active_feed(&r);
+        *r.state.lock().unwrap() = "gone";
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), HostMessage::CallConcluded(testing::call(&dir, "sys1", 101))]);
+        assert_eq!(out.results()[0].2, "AlertPage revoked this feed", "{:?}", out.results());
+        assert_eq!(feeds_in(&dir)[&7].status, Status::Revoked);
+    }
+
+    /// Refused while AlertPage still has it active (its servers haven't taken it up, say): the
+    /// upload fails as any refused one does, the feed stays, and it asks at most once a period.
+    #[test]
+    fn a_refused_feed_that_isnt_revoked_keeps_trying_and_asks_once_a_period() {
+        let r = registry();
+        let dir = active_feed(&r);
+        *r.state.lock().unwrap() = "unpulled";
+        let mut config = reg_config(&r);
+        config["checkMs"] = json!(3_600_000);
+        let asked = checks(&r);
+        let call = || HostMessage::CallConcluded(testing::call(&dir, "sys1", 101));
+        let out = testing::run::<AlertPage>([reg_hello(&dir, config, reg_system()), call(), call(), call()]);
+        assert!(out.results().iter().all(|x| x.1 == Outcome::Failed), "{:?}", out.results());
+        assert_eq!(checks(&r), asked + 1, "asked once, not for every call");
+        assert_eq!(feeds_in(&dir)[&7].status, Status::Active);
     }
 
     #[test]

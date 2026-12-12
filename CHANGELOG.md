@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0]
+
+- **A revoked feed stops uploading.** When AlertPage refuses a registered feed's key, the plugin
+  asks how the feed stands (at most once every 10 minutes). If AlertPage revoked it, the log says
+  so with its reason, and the system's calls are skipped as *AlertPage revoked this feed* without
+  being sent. A feed AlertPage has no record of any more is treated the same way. Untick
+  **Register** and tick it again to ask anew.
+- Unticking **Register** forgets the feed even when no other system is left to upload (the
+  plugin can't start then, but ticking it again now asks anew instead of finding the old feed).
+
 ## [0.2.1]
 
 - **Calls from a system that lists no sites now upload** when they name a site anyway (a

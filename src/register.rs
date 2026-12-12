@@ -27,6 +27,8 @@ pub enum Status {
     Active,
     /// AlertPage declined it.
     Denied,
+    /// AlertPage took it back after approving it: its key is no longer accepted.
+    Revoked,
 }
 
 /// A system's request, as kept in the data folder.
@@ -38,7 +40,7 @@ pub struct Feed {
     /// Its AlertPage system name, once approved.
     #[serde(default)]
     pub name: String,
-    /// Why it was declined.
+    /// Why it was declined or revoked.
     #[serde(default)]
     pub reason: String,
 }
@@ -160,6 +162,7 @@ impl Client {
         match text("status").as_str() {
             "pending" => now.status = Status::Pending,
             "denied" => (now.status, now.reason) = (Status::Denied, text("reason")),
+            "revoked" => (now.status, now.reason) = (Status::Revoked, text("reason")),
             "approved" => {
                 now.name = text("system");
                 let active = j.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -239,7 +242,7 @@ fn round(host: &Host, client: &Client, dir: &Path, feeds: &Mutex<Feeds>, systems
                     continue;
                 }
             },
-            Some(f) if matches!(f.status, Status::Active | Status::Denied) => continue,
+            Some(f) if matches!(f.status, Status::Active | Status::Denied | Status::Revoked) => continue,
             Some(f) => match client.check(f) {
                 Ok(Checked::Now(n)) => Some(n),
                 Ok(Checked::Gone) => {
@@ -261,10 +264,8 @@ fn round(host: &Host, client: &Client, dir: &Path, feeds: &Mutex<Feeds>, systems
                     Status::Pending => {}
                     Status::Approved => host.info(format!("{}: AlertPage approved the feed as {}; uploads start once it's active", s.short_name, n.name)),
                     Status::Active => host.info(format!("{}: the feed is active: uploading as {}", s.short_name, n.name)),
-                    Status::Denied => {
-                        let why = if n.reason.is_empty() { String::new() } else { format!(": {}", n.reason) };
-                        host.warn(format!("{}: AlertPage declined the feed{why}", s.short_name));
-                    }
+                    Status::Denied => host.warn(format!("{}: AlertPage declined the feed{}", s.short_name, because(&n.reason))),
+                    Status::Revoked => host.warn(revoked(&s.short_name, n)),
                 }
             }
             let mut all = feeds.lock().unwrap();
@@ -281,6 +282,40 @@ fn round(host: &Host, client: &Client, dir: &Path, feeds: &Mutex<Feeds>, systems
         }
     }
     !waiting
+}
+
+/// ": <reason>", or nothing when there's none.
+pub fn because(reason: &str) -> String {
+    if reason.is_empty() { String::new() } else { format!(": {reason}") }
+}
+
+/// What the log says when a feed is found revoked.
+pub fn revoked(short_name: &str, f: &Feed) -> String {
+    format!("{short_name}: AlertPage revoked the feed {}{}; not uploading it any more", f.name, because(&f.reason))
+}
+
+/// After AlertPage refused a registered feed's key: how the feed stands now, saved. It's checked
+/// as a waiting one is; one it has no record of is taken as revoked (it can't be uploaded as
+/// either way). `None` when AlertPage couldn't be asked: nothing is changed then.
+pub fn recheck(host: &Host, client: &Client, dir: &Path, feeds: &Mutex<Feeds>, id: u32, short_name: &str) -> Option<Feed> {
+    let had = feeds.lock().unwrap().get(&id).cloned()?;
+    let now = match client.check(&had) {
+        Ok(Checked::Now(n)) => n,
+        Ok(Checked::Gone) => Feed { status: Status::Revoked, reason: "AlertPage has no record of it".into(), ..had.clone() },
+        Err(_) => return None,
+    };
+    if now != had {
+        match now.status {
+            Status::Revoked => host.warn(revoked(short_name, &now)),
+            s => host.info(format!("{short_name}: AlertPage refused the feed's key; it says the feed is {}", format!("{s:?}").to_lowercase())),
+        }
+        let mut all = feeds.lock().unwrap();
+        all.insert(id, now.clone());
+        if let Err(e) = save(dir, &all) {
+            host.warn(format!("couldn't save the feeds' state: {e}"));
+        }
+    }
+    Some(now)
 }
 
 /// This computer's name, to tell AlertPage which node asks.

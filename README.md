@@ -55,6 +55,12 @@ anew. Giving the system an **AlertPage system** name yourself always wins over r
 Sites of a multi-site system can still set their own **AlertPage system** and **API key**; the
 others upload as the registered feed.
 
+AlertPage can also revoke a feed it approved. The next upload is refused, so the plugin asks
+how its feed stands, learns it's revoked, and stops uploading that system: the log says so (with
+AlertPage's reason), and the card's **Why skipped** says *AlertPage revoked this feed*. A refused
+upload for any other reason fails as usual, and the plugin asks at most once every 10 minutes.
+Untick **Register** and tick it again to ask for a new feed.
+
 ## How it runs
 
 - Calls upload on two threads, and the plugin's card shows the queue, results and AlertPage's

@@ -84,6 +84,13 @@ pub fn filename_only(call: &ConcludedCall) -> String {
     from(&call.files.json).or_else(|| from(Path::new(&call.path))).unwrap_or_else(|| "call".into())
 }
 
+const REFUSED: &str = "AlertPage refused the API key";
+
+/// Whether a try failed on the key (or system name): a registered feed then asks how it stands.
+pub fn refused_key(a: &Attempt) -> bool {
+    matches!(a, Attempt::Fail(m) if m.starts_with(REFUSED))
+}
+
 /// What its answer makes of a try. What the card and log show never repeats the server's address
 /// or its own words (a PHP warning names its files): only what it means.
 fn outcome(system: &str, status: u16, retry_after: Option<&str>, text: &str) -> Attempt {
@@ -92,7 +99,7 @@ fn outcome(system: &str, status: u16, retry_after: Option<&str>, text: &str) -> 
         return Attempt::Done { url: String::new() };
     }
     if text.contains("Bad API Key") {
-        return Attempt::Fail(format!("AlertPage refused the API key for system {system} (or doesn't know the system)"));
+        return Attempt::Fail(format!("{REFUSED} for system {system} (or doesn't know the system)"));
     }
     // Its own trouble: the call is fine, so it's tried again.
     if text.contains("Could not open the system file") {
@@ -115,6 +122,8 @@ mod tests {
         assert!(matches!(ok("Call imported successfully."), Attempt::Done { .. }));
         assert!(matches!(ok("<br />\n<b>Notice</b>: ...<br />\nCall imported successfully."), Attempt::Done { .. }));
         assert!(matches!(ok("Bad API Key"), Attempt::Fail(m) if m.contains("API key")));
+        assert!(refused_key(&ok("Bad API Key")));
+        assert!(!refused_key(&ok("Could not open the system file.")) && !refused_key(&ok("Call imported successfully.")));
         assert!(matches!(ok("Could not open the system file."), Attempt::Retry(m) if !m.contains("file")));
         assert!(matches!(ok("<!doctype html><html><body>Not here</body></html>"), Attempt::Fail(m) if m.contains("unexpectedly")));
         // Its own words aren't repeated (a PHP warning names its files).
