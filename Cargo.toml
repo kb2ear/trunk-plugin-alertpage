@@ -2,7 +2,7 @@
 # The plugin's id: it names the executable, the release files and the
 # plugin's entry in the registry.
 name = "alertpage"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Uploads recorded calls to AlertPage."
 license = "MIT"

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1]
+
+- **Calls from a system that lists no sites now upload** when they name a site anyway (a
+  conventional system's calls can): they were skipped as "none of the sites that heard it has an
+  AlertPage system", for a system named by hand and a registered feed alike. With no sites listed,
+  none can be one the plugin is switched off for, so such a call goes with the system's settings.
+- Says when a registered feed is approved but not active yet, at start and on its skipped calls.
+
 ## [0.2.0]
 
 - **Register a system with AlertPage.** A system with no AlertPage system name can tick

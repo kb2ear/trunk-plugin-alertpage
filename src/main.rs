@@ -303,8 +303,18 @@ impl Plugin for AlertPage {
                 }
             }
             // Each AlertPage system the sites that heard it send to, once.
+            let mut targets = t.system.targets(&call.call);
+            // A system that lists no sites (conventional) can still name one on its calls: the SDK
+            // then finds no settings for it. With no sites listed, none can be one the plugin is
+            // off for, so the call goes with the system's.
+            if targets.is_empty()
+                && t.system.sites.is_empty()
+                && let Some(config) = t.system.config.as_ref()
+            {
+                targets.push(trunk_recorder_plugin::Target { site: None, config });
+            }
             let mut nodes: Vec<(String, String)> = Vec::new();
-            for d in t.system.targets(&call.call) {
+            for d in targets {
                 let n = node(d.config, &global).map(|(s, k)| (s.to_string(), k.to_string())).or_else(|| feed.clone());
                 if let Some(n) = n.filter(|n| !nodes.contains(n)) {
                     nodes.push(n);
@@ -691,6 +701,48 @@ mod tests {
 
     fn feeds_in(dir: &std::path::Path) -> register::Feeds {
         register::load(&dir.join("data"))
+    }
+
+    /// A conventional system lists no sites, but its calls can still name one: they upload, as a
+    /// hand-named system and as a registered feed alike.
+    #[test]
+    fn calls_naming_a_site_the_system_doesnt_list_still_upload() {
+        let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
+        let mut h = testing::hello(&dir, json!({ "url": url(&server) }));
+        h.systems[0].kind = trunk_recorder_plugin::SystemKind::Conventional;
+        h.systems[0].config = json!({ "system": "ex-nj-conv", "apiKey": "good" });
+        assert!(h.systems[0].sites.is_empty());
+        let mut call = testing::call(&dir, "sys1", 101);
+        (call.call.site, call.call.site_id) = ("mcnj".into(), 12);
+        let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
+        assert_eq!(text(&server.requests()[0], "system"), "ex-nj-conv");
+
+        // The same with a registered feed, active.
+        let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
+        *r.state.lock().unwrap() = "active";
+        // Asked, then (next start) found active.
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        let _ = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system())]);
+        assert_eq!(feeds_in(&dir)[&7].status, Status::Active);
+        let mut call = testing::call(&dir, "sys1", 101);
+        (call.call.site, call.call.site_id) = ("mcnj".into(), 12);
+        let out = testing::run::<AlertPage>([reg_hello(&dir, reg_config(&r), reg_system()), HostMessage::CallConcluded(call)]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
+    }
+
+    /// A site the plugin is off for still sends nothing: only a system with no sites listed falls back.
+    #[test]
+    fn a_site_the_plugin_is_off_for_still_sends_nothing() {
+        let (dir, server) = (testing::temp_dir("alertpage"), alertpage());
+        let mut h = testing::hello(&dir, json!({ "url": url(&server) }));
+        h.systems[0].config = json!({ "system": "ex-nj-sys", "apiKey": "good" });
+        h.systems[0].sites = vec![SiteInfo { id: 7, name: "north".into(), config: Value::Null }];
+        let mut call = testing::call(&dir, "sys1", 101);
+        (call.call.site, call.call.site_id) = ("south".into(), 8);
+        let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
+        assert_eq!(out.results()[0].1, Outcome::Skipped, "{:?}", out.results());
+        assert!(server.requests().is_empty());
     }
 
     #[test]
