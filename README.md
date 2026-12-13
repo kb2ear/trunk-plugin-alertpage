@@ -4,7 +4,7 @@ A [Trunk Recorder Pro](https://github.com/TrunkRecorder/trunk-recorder-pro) plug
 recorded calls to [AlertPage](https://alertpage.net), as AlertPage's Trunk Recorder upload script
 did: each call's audio (M4A; WAV when the recorder has no M4A encoder) and its JSON.
 
-Needs Trunk Recorder Pro 0.6.0 or later (plugin SDK 0.22.0).
+Needs Trunk Recorder Pro 0.6.0 or later (built on plugin SDK 0.23.0).
 
 ## Settings
 

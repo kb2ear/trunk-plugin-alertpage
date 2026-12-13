@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.1]
+
+- Built on plugin SDK 0.23.0, for Trunk Recorder Pro 0.7.0. Nothing changes in what it uploads or
+  how; it still runs on 0.6.x.
+
 ## [0.3.0]
 
 - **A revoked feed stops uploading.** When AlertPage refuses a registered feed's key, the plugin
