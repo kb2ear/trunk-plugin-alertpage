@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0]
+
+- **AlertPage can rename a feed or give it a new key, and the plugin follows** with no one
+  changing its settings. Every active feed is checked twice a day, and at once when AlertPage
+  refuses its key; a call refused because the feed changed is sent again with the new name and
+  key, so none is lost. The log says what changed.
+- **A name and key typed in are adopted:** at start the plugin hands them over to AlertPage (if
+  they're a feed it has), so they follow changes as a registered feed does. A system's new
+  **Keep this name and key as typed** setting keeps them as typed. A site's own name and key are
+  used as typed.
+- A registered feed no longer stops being checked once active.
+
 ## [0.3.1]
 
 - Built on plugin SDK 0.23.0, for Trunk Recorder Pro 0.7.0. Nothing changes in what it uploads or

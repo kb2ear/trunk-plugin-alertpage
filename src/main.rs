@@ -15,7 +15,7 @@ use trunk_recorder_plugin::{
     Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Setup, System, TalkgroupFilter, Talkgroups, Topic, format,
 };
 
-use register::{Ask, Client, Registering, Registrar, Status};
+use register::{Ask, Client, Pair, Registering, Registrar, Status};
 use upload::{Upload, Uploader};
 
 /// Where calls go: AlertPage's upload, fixed (it isn't a setting).
@@ -24,6 +24,8 @@ const URL: &str = "https://signal.alertpage.net/file.php";
 const REGISTER: &str = "register.php";
 /// How often a waiting feed is checked on.
 const CHECK_EVERY: Duration = Duration::from_secs(600);
+/// How often an active feed is (for a new name or key, or revoked): twice a day.
+const ACTIVE_CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
 
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -49,6 +51,9 @@ struct Config {
     #[cfg(test)]
     #[schemars(skip)]
     check_ms: u64,
+    #[cfg(test)]
+    #[schemars(skip)]
+    active_check_ms: u64,
 }
 
 fn url_of(c: &Config) -> &str {
@@ -74,6 +79,15 @@ fn check_every(c: &Config) -> Duration {
     CHECK_EVERY
 }
 
+fn active_every(c: &Config) -> Duration {
+    #[cfg(test)]
+    if c.active_check_ms > 0 {
+        return Duration::from_millis(c.active_check_ms);
+    }
+    let _ = c;
+    ACTIVE_CHECK_EVERY
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct SystemConfig {
@@ -87,6 +101,11 @@ struct SystemConfig {
     /// This system's own AlertPage API key. Empty: the plugin's.
     #[schemars(extend("x-secret" = true))]
     api_key: String,
+    /// Keep this name and key as typed
+    ///
+    /// Without it, AlertPage keeps the name and key above up to date by itself: a rename or a new
+    /// key from AlertPage reaches this computer with no one changing them here.
+    keep_mine: bool,
     // The talkgroups to upload: a menu, and the lists it asks for.
     #[serde(flatten)]
     talkgroups: Talkgroups,
@@ -116,6 +135,14 @@ struct SystemConfig {
 /// Whether a system registers: asked to, with no AlertPage system name of its own.
 fn registers(c: &SystemConfig) -> bool {
     c.register && c.system.trim().is_empty()
+}
+
+/// The name and key typed into a system that AlertPage is to keep up to date (adopt).
+fn adopts(c: &SystemConfig, global: &str) -> Option<Pair> {
+    if c.keep_mine || registers(c) {
+        return None;
+    }
+    node(c, global).map(|(name, key)| Pair { name: name.into(), key: key.into() })
 }
 
 /// What a registering system needs, said at start.
@@ -160,7 +187,8 @@ fn check_name(what: &str, c: &SystemConfig, global: &str) -> Result<(), String> 
 /// What a system's calls go with.
 struct Target {
     filter: TalkgroupFilter,
-    /// It uploads as the feed it registered (by system id), once that's active.
+    /// It uploads as the feed it registered or adopted (by system id), once that's active; an
+    /// adopted one uses the name and key typed in until then.
     feed: Option<u32>,
     /// The system, with its settings and its sites' ([`System::targets`]).
     system: System<Config, SystemConfig>,
@@ -197,8 +225,9 @@ impl Plugin for AlertPage {
         let hostname = register::hostname();
         for s in setup.systems {
             let Some(c) = &s.config else { continue };
-            let feed = registers(c).then_some(s.id);
-            if feed.is_some() {
+            let typed = adopts(c, &global);
+            let feed = (registers(c) || typed.is_some()).then_some(s.id);
+            if registers(c) {
                 check_register(&s.short_name, c, &setup.config)?;
             } else {
                 check_name(&s.short_name, c, &global)?;
@@ -214,7 +243,7 @@ impl Plugin for AlertPage {
             }
             let filter = c.talkgroups.filter_for(&s.short_name)?;
             let filtered = if filter.is_empty() { String::new() } else { format!(", talkgroups: {}", filter.describe()) };
-            match (node(c, &global), feed) {
+            match (node(c, &global), feed.filter(|_| typed.is_none())) {
                 (Some((system, _)), _) => host.info(format!("uploading {} as {system}{filtered}", s.short_name)),
                 (None, Some(_)) => host.info(format!("uploading {} as the feed it registers with AlertPage{filtered}", s.short_name)),
                 (None, None) => host.info(format!("uploading {} only from its sites with an AlertPage system of their own{filtered}", s.short_name)),
@@ -239,16 +268,17 @@ impl Plugin for AlertPage {
                         system_kind: serde_json::to_value(s.kind).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
                         system_label: s.name.clone(),
                     },
+                    adopt: typed,
                 });
             }
             targets.insert(s.short_name.clone(), Target { filter, feed, system: s });
         }
-        // The feeds registered: those of systems that no longer register are forgotten
-        // (ticking Register again asks anew), even when
-        // nothing is left to upload.
+        // The feeds registered or adopted: those of systems that no longer register are forgotten
+        // (ticking Register again asks anew), even when nothing is left to upload; so is an adopted
+        // one whose name or key was typed in differently since (adopted again).
         let mut feeds = register::load(&setup.data_dir);
         let before = feeds.len();
-        feeds.retain(|id, _| registering.iter().any(|r| r.id == *id));
+        feeds.retain(|id, f| registering.iter().any(|r| r.id == *id && r.adopt == f.adopted));
         if feeds.len() != before {
             let _ = register::save(&setup.data_dir, &feeds);
         }
@@ -261,6 +291,16 @@ impl Plugin for AlertPage {
 
         for r in &registering {
             match feeds.get(&r.id) {
+                Some(f)
+                    if f.status == Status::Active
+                        && let Some(typed) = &r.adopt =>
+                {
+                    if f.name != typed.name {
+                        host.info(format!("{}: uploading as {}: AlertPage renamed it from {}", r.short_name, f.name, typed.name));
+                    } else if f.key != typed.key {
+                        host.info(format!("{}: uploading {} with the new key AlertPage gave it", r.short_name, f.name));
+                    }
+                }
                 Some(f) if f.status == Status::Active => host.info(format!("{}: registered as {}", r.short_name, f.name)),
                 Some(f) if f.status == Status::Denied => {
                     host.warn(format!("{}: AlertPage declined its feed; untick Register and tick it again to ask again", r.short_name))
@@ -283,7 +323,7 @@ impl Plugin for AlertPage {
         let rechecked: Mutex<HashMap<u32, Instant>> = Mutex::new(HashMap::new());
         let registrar = (!registering.is_empty()).then(|| {
             let client = Client::new(&register_url(&setup.config));
-            Registrar::start(host.clone(), client, setup.data_dir.clone(), feeds.clone(), registering, check_every(&setup.config))
+            Registrar::start(host.clone(), client, setup.data_dir.clone(), feeds.clone(), registering, check_every(&setup.config), active_every(&setup.config))
         });
 
         let opts = QueueOptions { noun: "upload", endpoint: Some("AlertPage".into()), ..QueueOptions::saved_in(&setup.data_dir) };
@@ -301,12 +341,16 @@ impl Plugin for AlertPage {
                 log.info(format!("{}: talkgroup {} isn't uploaded (talkgroup filter)", call.path, call.call.talkgroup));
                 return Attempt::Skip("talkgroup filter".into());
             }
-            // A registering system's feed: where its calls go, where a site has none of its own.
+            // A registering system's feed: where its calls go, where a site has none of its own. An
+            // adopted one: what the system's own name and key are now, once adopted.
             let mut feed: Option<(String, String)> = None;
             let mut waiting: Option<&str> = None;
+            let mut adopted = false;
             if let Some(id) = t.feed {
                 match feeds.lock().unwrap().get(&id) {
-                    Some(f) if f.status == Status::Active => feed = Some((f.name.clone(), f.key.clone())),
+                    Some(f) if f.status == Status::Active => (feed, adopted) = (Some(f.pair()), f.adopted.is_some()),
+                    None if t.system.config.as_ref().is_some_and(|c| adopts(c, &global).is_some()) => {}
+                    Some(f) if f.adopted.is_some() && f.status == Status::Revoked => (waiting, adopted) = (Some("AlertPage revoked this feed"), true),
                     Some(f) if f.status == Status::Denied => waiting = Some("AlertPage declined this feed"),
                     Some(f) if f.status == Status::Revoked => waiting = Some("AlertPage revoked this feed"),
                     Some(f) if f.status == Status::Approved => waiting = Some("approved; waiting for the feed to become active"),
@@ -325,9 +369,14 @@ impl Plugin for AlertPage {
             {
                 targets.push(trunk_recorder_plugin::Target { site: None, config });
             }
+            let own = t.system.config.as_ref();
             let mut nodes: Vec<(String, String)> = Vec::new();
             for d in targets {
-                let n = node(d.config, &global).map(|(s, k)| (s.to_string(), k.to_string())).or_else(|| feed.clone());
+                let n = if adopted && own.is_some_and(|c| std::ptr::eq(c, d.config)) {
+                    feed.clone()
+                } else {
+                    node(d.config, &global).map(|(s, k)| (s.to_string(), k.to_string())).or_else(|| feed.clone().filter(|_| !adopted))
+                };
                 if let Some(n) = n.filter(|n| !nodes.contains(n)) {
                     nodes.push(n);
                 }
@@ -348,11 +397,18 @@ impl Plugin for AlertPage {
                     due
                 };
                 let now = due.then(|| register::recheck(&log, client, &dir, &feeds, id, &call.call.short_name)).flatten();
-                if now.is_some_and(|f| f.status == Status::Revoked) {
-                    for (n, a) in nodes.iter().zip(tries.iter_mut()) {
-                        if n == mine {
-                            *a = Attempt::Skip("AlertPage revoked this feed".into());
+                for (n, a) in nodes.iter().zip(tries.iter_mut()) {
+                    if n != mine {
+                        continue;
+                    }
+                    match &now {
+                        Some(Some(f)) if f.status == Status::Revoked => *a = Attempt::Skip("AlertPage revoked this feed".into()),
+                        // Renamed or given a new key: sent again at once, as it is now.
+                        Some(Some(f)) if f.status == Status::Active && f.pair() != *mine => {
+                            let (system, api_key) = f.pair();
+                            *a = uploader.upload(&Upload { system: &system, api_key: &api_key, call });
                         }
+                        _ => {}
                     }
                 }
             }
@@ -434,6 +490,11 @@ mod tests {
         HostMessage::Hello(h)
     }
 
+    /// What was sent to file.php (a hand-named system also offers its name to be adopted).
+    fn sent(s: &MockServer) -> Vec<Request> {
+        s.requests().into_iter().filter(|r| r.path == "/file.php").collect()
+    }
+
     fn url(s: &MockServer) -> String {
         format!("{}/file.php", s.url())
     }
@@ -462,7 +523,7 @@ mod tests {
         ]);
         assert!(out.ready(), "{:?}", out.messages);
         assert_eq!(out.results(), vec![(call.path.clone(), Outcome::Ok, String::new(), String::new())]);
-        let reqs = server.requests();
+        let reqs = sent(&server);
         let r = &reqs[0];
         assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/file.php"));
         let name = "101-1700000101_851012500";
@@ -487,7 +548,7 @@ mod tests {
         call.files.m4a = None;
         let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call.clone())]);
         assert_eq!(out.results()[0].1, Outcome::Ok);
-        let audio = &parts(&server.requests()[0])[0];
+        let audio = &parts(&sent(&server)[0])[0];
         assert!(audio.1.ends_with(".wav") && audio.2 == "audio/wav", "{audio:?}");
         assert_eq!(audio.3, std::fs::read(&call.files.wav).unwrap());
     }
@@ -507,7 +568,7 @@ mod tests {
         let r = out.results();
         assert_eq!(r[0].1, Outcome::Failed);
         assert!(r[0].2.contains("API key") && r[0].2.contains("ex-nj-test"), "{}", r[0].2);
-        assert_eq!(server.requests().len(), 1);
+        assert_eq!(sent(&server).len(), 1);
     }
 
     /// Its own trouble, or it's down: the call waits for the next try.
@@ -551,7 +612,7 @@ mod tests {
         let out =
             testing::run::<AlertPage>([hello(&dir, &url(&server), json!({ "system": "ex-nj-test", "apiKey": "good" })), HostMessage::CallConcluded(silent)]);
         assert_eq!(out.results()[0].1, Outcome::Skipped);
-        assert!(server.requests().is_empty());
+        assert!(sent(&server).is_empty());
     }
 
     #[test]
@@ -564,7 +625,7 @@ mod tests {
         ]);
         let outcomes: Vec<Outcome> = out.results().into_iter().map(|r| r.1).collect();
         assert_eq!(outcomes.iter().filter(|o| **o == Outcome::Skipped).count(), 1);
-        assert_eq!(server.requests().len(), 1);
+        assert_eq!(sent(&server).len(), 1);
     }
 
     #[test]
@@ -601,7 +662,7 @@ mod tests {
                 vec![CallCopy { site_id: 7, site: "north".into(), ..Default::default() }, CallCopy { site_id: 8, site: "south".into(), ..Default::default() }];
             let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
             assert!(out.results().iter().all(|r| r.1 == Outcome::Ok), "{:?}", out.results());
-            let mut sent: Vec<String> = server.requests().iter().map(|r| format!("{}={}", text(r, "system"), text(r, "apikey"))).collect();
+            let mut sent: Vec<String> = sent(&server).iter().map(|r| format!("{}={}", text(r, "system"), text(r, "apikey"))).collect();
             sent.sort();
             sent
         };
@@ -637,7 +698,7 @@ mod tests {
             call.call.site = heard[0].1.into();
             call.call.copies = heard.iter().map(|&(site_id, site)| CallCopy { site_id, site: site.into(), ..Default::default() }).collect();
             let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
-            let mut systems: Vec<String> = server.requests().iter().map(|r| text(r, "system")).collect();
+            let mut systems: Vec<String> = sent(&server).iter().map(|r| text(r, "system")).collect();
             systems.sort();
             (systems, out.results().into_iter().map(|r| r.1).collect::<Vec<_>>())
         };
@@ -755,7 +816,7 @@ mod tests {
         (call.call.site, call.call.site_id) = ("mcnj".into(), 12);
         let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
         assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
-        assert_eq!(text(&server.requests()[0], "system"), "ex-nj-conv");
+        assert_eq!(text(&sent(&server)[0], "system"), "ex-nj-conv");
 
         // The same with a registered feed, active.
         let (dir, r) = (testing::temp_dir("alertpage-reg"), registry());
@@ -781,7 +842,7 @@ mod tests {
         (call.call.site, call.call.site_id) = ("south".into(), 8);
         let out = testing::run::<AlertPage>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
         assert_eq!(out.results()[0].1, Outcome::Skipped, "{:?}", out.results());
-        assert!(server.requests().is_empty());
+        assert!(sent(&server).is_empty());
     }
 
     #[test]
@@ -831,6 +892,141 @@ mod tests {
         // What the card and log show doesn't name the server.
         let shown = format!("{:?} {:?}", out.logs(), out.results());
         assert!(!shown.contains("register.php") && !shown.contains("127.0.0.1"), "{shown}");
+    }
+
+    /// AlertPage for adopting: the feed "ex-nj-hand" with key "hand-key" is in system.csv. `now`
+    /// is what it is at AlertPage now (changed there: renamed, or a new key); file.php takes only
+    /// that. `settling`: a change the servers may not have pulled yet (told only when refused).
+    struct Adoptive {
+        server: MockServer,
+        now: Arc<Mutex<(String, String)>>,
+        settling: Arc<Mutex<bool>>,
+        known: Arc<Mutex<bool>>,
+    }
+
+    fn adoptive() -> Adoptive {
+        let now = Arc::new(Mutex::new(("ex-nj-hand".to_string(), "hand-key".to_string())));
+        let settling = Arc::new(Mutex::new(false));
+        let known = Arc::new(Mutex::new(true));
+        let (n, st, kn) = (now.clone(), settling.clone(), known.clone());
+        let server = MockServer::start(move |req: &Request| {
+            let form = url_form(&req.body);
+            let get = |k: &str| form.get(k).cloned().unwrap_or_else(|| text_of(req, k));
+            let cur = n.lock().unwrap().clone();
+            match (req.path.as_str(), get("action").as_str()) {
+                ("/register.php", "adopt") if get("system") == "ex-nj-hand" && get("key") == "hand-key" && *kn.lock().unwrap() => {
+                    (200, json!({ "id": "adp1", "status": "approved", "system": cur.0, "key": cur.1, "active": true }).to_string())
+                }
+                ("/register.php", "adopt") => (400, json!({ "error": "that name and key aren't a feed AlertPage has" }).to_string()),
+                ("/register.php", "status") if get("id") == "adp1" && (get("key") == "hand-key" || get("key") == cur.1) && *kn.lock().unwrap() => {
+                    let told = if *st.lock().unwrap() && get("refused") != "1" { ("ex-nj-hand".to_string(), "hand-key".to_string()) } else { cur };
+                    (200, json!({ "status": "approved", "system": told.0, "key": told.1, "active": true }).to_string())
+                }
+                ("/register.php", _) => (404, json!({ "error": "no such request" }).to_string()),
+                ("/file.php", _) if text_of(req, "system") == cur.0 && text_of(req, "apikey") == cur.1 => (200, "Call imported successfully.".into()),
+                ("/file.php", _) => (200, "Bad API Key".into()),
+                _ => (404, "Not Found".into()),
+            }
+        });
+        Adoptive { server, now, settling, known }
+    }
+
+    fn hand_hello(dir: &std::path::Path, a: &Adoptive, system: Value) -> HostMessage {
+        let mut h = testing::hello(dir, json!({ "url": url(&a.server), "checkMs": 20 }));
+        h.systems[0].id = 9;
+        h.systems[0].short_name = "mcnj".into();
+        h.systems[0].config = system;
+        HostMessage::Hello(h)
+    }
+
+    fn hand() -> Value {
+        json!({ "system": "ex-nj-hand", "apiKey": "hand-key" })
+    }
+
+    fn adopt_asks(a: &Adoptive) -> usize {
+        a.server.requests().iter().filter(|q| url_form(&q.body).get("action").map(String::as_str) == Some("adopt")).count()
+    }
+
+    #[test]
+    fn a_hand_typed_name_and_key_is_adopted_and_still_uploads() {
+        let (dir, a) = (testing::temp_dir("alertpage-adopt"), adoptive());
+        let out = testing::run::<AlertPage>([hand_hello(&dir, &a, hand()), HostMessage::CallConcluded(testing::call(&dir, "mcnj", 101))]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
+        assert!(out.logs().iter().any(|l| l.1 == "mcnj: AlertPage keeps ex-nj-hand up to date from now on"), "{:?}", out.logs());
+        let f = &feeds_in(&dir)[&9];
+        assert_eq!(
+            (f.status, f.pair(), f.adopted.clone()),
+            (Status::Active, ("ex-nj-hand".into(), "hand-key".into()), Some(Pair { name: "ex-nj-hand".into(), key: "hand-key".into() }))
+        );
+        // Adopted once: a restart doesn't ask again.
+        let _ = testing::run::<AlertPage>([hand_hello(&dir, &a, hand())]);
+        assert_eq!(adopt_asks(&a), 1);
+        let shown = format!("{:?}", out.logs());
+        assert!(!shown.contains("register.php") && !shown.contains("127.0.0.1"), "{shown}");
+    }
+
+    /// Changed at AlertPage, and the servers have pulled it: the next upload is refused, the plugin
+    /// asks (saying so), gets the new name and key, and sends the same call again with them.
+    #[test]
+    fn a_change_at_alertpage_is_picked_up_when_the_old_key_is_refused_and_the_call_resent() {
+        let (dir, a) = (testing::temp_dir("alertpage-adopt"), adoptive());
+        let _ = testing::run::<AlertPage>([hand_hello(&dir, &a, hand())]);
+        *a.now.lock().unwrap() = ("ex-nj-renamed".into(), "new-key".into());
+        *a.settling.lock().unwrap() = true;
+        let out = testing::run::<AlertPage>([hand_hello(&dir, &a, hand()), HostMessage::CallConcluded(testing::call(&dir, "mcnj", 101))]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?} {:?}", out.results(), out.logs());
+        assert!(out.logs().iter().any(|l| l.1 == "mcnj: AlertPage renamed the feed ex-nj-hand to ex-nj-renamed, with a new key"), "{:?}", out.logs());
+        let last = sent(&a.server).pop().unwrap();
+        assert_eq!((text(&last, "system"), text(&last, "apikey")), ("ex-nj-renamed".into(), "new-key".into()));
+        assert_eq!(feeds_in(&dir)[&9].pair(), ("ex-nj-renamed".into(), "new-key".into()));
+        // From then on it uploads as the new feed straight away, and says so at start.
+        let before = sent(&a.server).len();
+        let out = testing::run::<AlertPage>([hand_hello(&dir, &a, hand()), HostMessage::CallConcluded(testing::call(&dir, "mcnj", 101))]);
+        assert_eq!(out.results()[0].1, Outcome::Ok);
+        assert_eq!(sent(&a.server).len(), before + 1, "sent once, with the new name and key");
+        assert!(out.logs().iter().any(|l| l.1 == "mcnj: uploading as ex-nj-renamed: AlertPage renamed it from ex-nj-hand"), "{:?}", out.logs());
+    }
+
+    #[test]
+    fn keep_this_name_and_key_doesnt_hand_them_over() {
+        let (dir, a) = (testing::temp_dir("alertpage-adopt"), adoptive());
+        let out = testing::run::<AlertPage>([
+            hand_hello(&dir, &a, json!({ "system": "ex-nj-hand", "apiKey": "hand-key", "keepMine": true })),
+            HostMessage::CallConcluded(testing::call(&dir, "mcnj", 101)),
+        ]);
+        assert_eq!(out.results()[0].1, Outcome::Ok);
+        assert_eq!(adopt_asks(&a), 0);
+        assert!(feeds_in(&dir).is_empty());
+    }
+
+    /// A name and key AlertPage doesn't have (or a server that can't adopt): said once, and
+    /// uploaded as typed.
+    #[test]
+    fn a_name_and_key_alertpage_wont_adopt_upload_as_typed() {
+        let (dir, a) = (testing::temp_dir("alertpage-adopt"), adoptive());
+        *a.known.lock().unwrap() = false;
+        let out = testing::run::<AlertPage>([hand_hello(&dir, &a, hand()), HostMessage::CallConcluded(testing::call(&dir, "mcnj", 101))]);
+        assert!(
+            out.logs()
+                .iter()
+                .any(|l| l.1 == "mcnj: AlertPage can't keep ex-nj-hand up to date (that name and key aren't a feed AlertPage has); uploading it as typed"),
+            "{:?}",
+            out.logs()
+        );
+        assert!(feeds_in(&dir).is_empty());
+        let last = sent(&a.server).pop().unwrap();
+        assert_eq!(text(&last, "system"), "ex-nj-hand");
+    }
+
+    /// Typed in differently since: the old adoption is let go and the new pair adopted.
+    #[test]
+    fn a_name_typed_in_anew_is_adopted_anew() {
+        let (dir, a) = (testing::temp_dir("alertpage-adopt"), adoptive());
+        let _ = testing::run::<AlertPage>([hand_hello(&dir, &a, hand())]);
+        assert_eq!(adopt_asks(&a), 1);
+        let _ = testing::run::<AlertPage>([hand_hello(&dir, &a, json!({ "system": "ex-nj-other", "apiKey": "hand-key" }))]);
+        assert!(feeds_in(&dir).is_empty(), "the old adoption is let go; the new pair isn't AlertPage's");
+        assert_eq!(adopt_asks(&a), 2);
     }
 
     /// Registered and active (two starts: asked, then found active).
@@ -937,7 +1133,7 @@ mod tests {
         let client = Client::new(&register_url(&serde_json::from_value(reg_config(&r)).unwrap()));
         let mut f = feeds_in(&dir)[&7].clone();
         f.key = "not-its-key".into();
-        assert_eq!(client.check(&f), Ok(register::Checked::Gone));
+        assert_eq!(client.check(&f, false), Ok(register::Checked::Gone));
     }
 
     #[test]
@@ -979,7 +1175,7 @@ mod tests {
         sys["system"] = json!("ex-nj-middlesex");
         let out = testing::run::<AlertPage>([reg_hello(&dir, config, sys), HostMessage::CallConcluded(testing::call(&dir, "sys1", 101))]);
         assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
-        assert!(r.server.requests().iter().all(|q| q.path != "/register.php"));
+        assert!(r.server.requests().iter().all(|q| url_form(&q.body).get("action").map(String::as_str) != Some("register")));
     }
 
     /// Registering against a real server, a step at a time, when asked (it registers a test feed):
@@ -992,7 +1188,12 @@ mod tests {
         let dir = std::path::PathBuf::from(var("ALERTPAGE_DIR"));
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let config = json!({ "url": var("ALERTPAGE_URL"), "contactName": "Live Test", "contactEmail": "live@example.com", "checkMs": 50 });
-        let mut msgs = vec![reg_hello(&dir, config, reg_system())];
+        // ALERTPAGE_HAND=<name>:<key>: a hand-named system (adopted) in place of one that registers.
+        let system = match std::env::var("ALERTPAGE_HAND").ok().and_then(|v| v.split_once(':').map(|(n, k)| (n.to_string(), k.to_string()))) {
+            Some((name, key)) => json!({ "system": name, "apiKey": key }),
+            None => reg_system(),
+        };
+        let mut msgs = vec![reg_hello(&dir, config, system)];
         if std::env::var("ALERTPAGE_CALL").is_ok() {
             msgs.push(HostMessage::CallConcluded(testing::call(&dir, "sys1", 101)));
         }

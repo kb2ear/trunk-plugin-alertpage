@@ -21,6 +21,7 @@ For each system (its card, under **Plugins** > **AlertPage**):
 |---|---|
 | **AlertPage system** (`system`) | The system's name at AlertPage, like `ex-nj-county` or `ex-oh-county` |
 | **API key** (`apiKey`) | This system's own key. Empty: the plugin's |
+| **Keep this name and key as typed** (`keepMine`) | Off: AlertPage keeps the name and key up to date by itself (below) |
 | **Talkgroups** | All, only some, or all but some |
 
 A system without an AlertPage system name isn't uploaded, unless it registers (below).
@@ -60,6 +61,23 @@ how its feed stands, learns it's revoked, and stops uploading that system: the l
 AlertPage's reason), and the card's **Why skipped** says *AlertPage revoked this feed*. A refused
 upload for any other reason fails as usual, and the plugin asks at most once every 10 minutes.
 Untick **Register** and tick it again to ask for a new feed.
+
+## Changes from AlertPage
+
+AlertPage can rename a feed or give it a new key, and the plugin follows without anyone touching
+its settings:
+
+- **A registered feed** follows by itself.
+- **A name and key typed in** are handed over to AlertPage when the plugin starts ("adopted"), if
+  they're a feed AlertPage has; the log says *AlertPage keeps ex-nj-… up to date from now on*. Tick
+  **Keep this name and key as typed** to keep them exactly as typed instead. A site's own name and
+  key are always used as typed.
+
+The plugin checks each such feed twice a day. When AlertPage refuses a feed's key, it asks at
+once, and if the feed was renamed or given a new key, it sends the same call again with them: no
+call is lost. The log says *AlertPage renamed the feed ex-nj-… to ex-nj-…* (or *gave the feed …
+a new key*), and the settings still show what was typed. Changing the name or key typed in
+hands the new ones over in their place.
 
 ## How it runs
 
