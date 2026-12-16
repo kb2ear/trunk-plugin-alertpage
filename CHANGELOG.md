@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1]
+
+- **Uploads 8 calls at once** (2 before). AlertPage takes about 5 seconds to answer each upload,
+  so a busy system could bring calls faster than 2 at a time sent them, and they queued: on a
+  busy county system they arrived about 8 minutes late. upload.sh sent each call as it came.
+
 ## [0.4.0]
 
 - **AlertPage can rename a feed or give it a new key, and the plugin follows** with no one

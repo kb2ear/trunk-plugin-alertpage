@@ -22,6 +22,8 @@ use upload::{Upload, Uploader};
 const URL: &str = "https://signal.alertpage.net/file.php";
 /// Where a feed asks to be registered, beside it.
 const REGISTER: &str = "register.php";
+/// Calls uploaded at once.
+const UPLOADS_AT_ONCE: usize = 8;
 /// How often a waiting feed is checked on.
 const CHECK_EVERY: Duration = Duration::from_secs(600);
 /// How often an active feed is (for a new name or key, or revoked): twice a day.
@@ -326,7 +328,9 @@ impl Plugin for AlertPage {
             Registrar::start(host.clone(), client, setup.data_dir.clone(), feeds.clone(), registering, check_every(&setup.config), active_every(&setup.config))
         });
 
-        let opts = QueueOptions { noun: "upload", endpoint: Some("AlertPage".into()), ..QueueOptions::saved_in(&setup.data_dir) };
+        // Uploads at once: AlertPage takes a few seconds to answer each, and a busy system brings
+        // more than two at a time could keep up with (upload.sh sent each call as it came).
+        let opts = QueueOptions { noun: "upload", endpoint: Some("AlertPage".into()), threads: UPLOADS_AT_ONCE, ..QueueOptions::saved_in(&setup.data_dir) };
         let log = host.clone();
         let queue = CallQueue::start(host, opts, move |call: &ConcludedCall| {
             // By short name: a call saved for a later run still finds its system.
