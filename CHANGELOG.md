@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.0]
+
+- **Needs Trunk Recorder Pro 0.8.0 or later** (plugin SDK 0.26.1). An older recorder shows it as
+  needing a newer Trunk Recorder Pro and won't start it: keep 0.4.1 on those nodes.
+- **Calls waiting to upload aren't lost when the recorder stops or restarts mid-upload.** The plugin
+  saves them, the one being uploaded too, before it's ended, and sends them at the next start. A
+  huge `Retry-After` from AlertPage no longer stops its uploads.
+- **Keep this name and key as typed** and the RadioReference system and site ids fold under
+  **More** on a system's settings (Trunk Recorder Pro 0.8.1 and later).
+
 ## [0.4.1]
 
 - **Uploads 8 calls at once** (2 before). AlertPage takes about 5 seconds to answer each upload,

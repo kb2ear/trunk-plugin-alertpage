@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use trunk_recorder_plugin::{
-    Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Setup, System, TalkgroupFilter, Talkgroups, Topic, format,
+    Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Report, Setup, System, TalkgroupFilter, Talkgroups, Topic, format,
 };
 
 use register::{Ask, Client, Pair, Registering, Registrar, Status};
@@ -107,6 +107,7 @@ struct SystemConfig {
     ///
     /// Without it, AlertPage keeps the name and key above up to date by itself: a rename or a new
     /// key from AlertPage reaches this computer with no one changing them here.
+    #[schemars(extend("x-advanced" = true))]
     keep_mine: bool,
     // The talkgroups to upload: a menu, and the lists it asks for.
     #[serde(flatten)]
@@ -127,10 +128,12 @@ struct SystemConfig {
     /// RadioReference system
     ///
     /// For registering: its RadioReference system id, if it has one.
+    #[schemars(extend("x-advanced" = true))]
     rr_system: Option<u32>,
     /// RadioReference site
     ///
     /// For registering: its RadioReference site id, if it has one.
+    #[schemars(extend("x-advanced" = true))]
     rr_site: Option<u32>,
 }
 
@@ -421,8 +424,9 @@ impl Plugin for AlertPage {
         Ok(AlertPage { queue, registrar })
     }
 
-    fn call_concluded(&mut self, call: ConcludedCall) {
-        self.queue.push(call);
+    fn call_concluded(&mut self, call: ConcludedCall) -> Report {
+        // The queue reports on it once it's uploaded (or not).
+        self.queue.push(call)
     }
 
     fn shutdown(&mut self, grace: Duration) {
@@ -510,6 +514,12 @@ mod tests {
         assert!(m.system_overrides.is_empty());
         assert_eq!(m.site_overrides, ["system", "apiKey"]);
         assert!(m.site_overrides.iter().all(|k| m.system_config.as_ref().unwrap()["properties"].get(k).is_some()));
+        // Settings few change fold under More.
+        let props = &m.system_config.as_ref().unwrap()["properties"];
+        for k in ["keepMine", "rrSystem", "rrSite"] {
+            assert_eq!(props[k]["x-advanced"], true, "{k}: {}", props[k]);
+        }
+        assert!(props["system"].get("x-advanced").is_none());
         // Nothing in the settings forms names the upload address or upload.sh.
         let forms = serde_json::to_string(&(&m.config, &m.system_config, &m.description)).unwrap();
         for word in ["file.php", "upload.sh", "signal.alertpage.net", "register.php"] {
